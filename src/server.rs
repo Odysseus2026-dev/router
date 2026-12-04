@@ -30,7 +30,7 @@ use axum::{
 };
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -641,6 +641,32 @@ async fn finish_session(
     Json(json!({ "status": "ok", "session_id": session_id })).into_response()
 }
 
+/// GET /pd/membership (runtime P/D membership on only)
+async fn get_pd_membership(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    match state.router.pd_membership() {
+        Some(membership) => Json(membership).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// POST /pd/membership {"expected_revision", "prefill": [..], "decode": [..]}
+async fn post_pd_membership(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    state.router.update_pd_membership(body).await
+}
+
 // ---------- Worker management endpoints (RESTful) ----------
 
 /// POST /workers - Add a new worker with full configuration
@@ -935,6 +961,15 @@ pub fn build_app_with_wasm_middleware(
         .route("/get_loads", get(get_loads))
         .route("/scheduling/diagnostics", get(scheduling_diagnostics))
         .route("/finish_session", post(finish_session));
+    // Registered only when on: otherwise the path keeps its old fallback.
+    let admin_routes = if app_state.router.pd_membership().is_some() {
+        admin_routes.route(
+            "/pd/membership",
+            get(get_pd_membership).post(post_pd_membership),
+        )
+    } else {
+        admin_routes
+    };
 
     // Worker management routes
     let worker_routes = Router::new()

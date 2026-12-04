@@ -26,17 +26,22 @@ pub const VIRTUAL_NODES_PER_WORKER: u32 = 160;
 /// ensuring that requests from the same user/session consistently go to the same worker.
 #[derive(Debug)]
 pub struct ConsistentHashPolicy {
-    /// Hash ring mapping hash values to worker URLs
-    hash_ring: RwLock<BTreeMap<u64, String>>,
-    /// Current set of workers (for detecting changes)
-    current_workers: RwLock<Vec<String>>,
+    /// The ring and the worker list it was built from, swapped as one value
+    /// so a selection never reads a ring built for another worker set.
+    ring: RwLock<Arc<HashRing>>,
+}
+
+/// Hash ring mapping hash values to worker URLs, for exactly `workers`.
+#[derive(Debug, Default)]
+struct HashRing {
+    workers: Vec<String>,
+    ring: BTreeMap<u64, String>,
 }
 
 impl ConsistentHashPolicy {
     pub fn new() -> Self {
         Self {
-            hash_ring: RwLock::new(BTreeMap::new()),
-            current_workers: RwLock::new(Vec::new()),
+            ring: RwLock::new(Arc::default()),
         }
     }
 
@@ -242,15 +247,18 @@ impl ConsistentHashPolicy {
         )
     }
 
-    /// Update the hash ring when workers change
-    fn update_hash_ring(&self, workers: &[Arc<dyn Worker>]) {
+    /// The ring for `workers`: the stored one if it was built for the same
+    /// list, else a new one, which is stored and returned. The caller uses the
+    /// returned ring, so a concurrent rebuild for another list cannot change
+    /// this selection.
+    fn ring_for(&self, workers: &[Arc<dyn Worker>]) -> Arc<HashRing> {
         let worker_urls: Vec<String> = workers.iter().map(|w| w.url().to_string()).collect();
 
         // Check if workers have changed
         {
-            let current = self.current_workers.read().unwrap();
-            if *current == worker_urls {
-                return; // No change needed
+            let current = self.ring.read().unwrap();
+            if current.workers == worker_urls {
+                return Arc::clone(&current);
             }
         }
 
@@ -266,28 +274,31 @@ impl ConsistentHashPolicy {
             }
         }
 
-        // Update both the ring and current workers
-        {
-            let mut ring = self.hash_ring.write().unwrap();
-            *ring = new_ring;
-        }
-        {
-            let mut current = self.current_workers.write().unwrap();
-            *current = worker_urls;
-        }
+        let built = Arc::new(HashRing {
+            workers: worker_urls,
+            ring: new_ring,
+        });
+        *self.ring.write().unwrap() = Arc::clone(&built);
 
         info!(
             "Updated consistent hash ring with {} workers and {} virtual nodes",
             workers.len(),
             workers.len() as u32 * VIRTUAL_NODES_PER_WORKER
         );
+        built
+    }
+
+    /// Worker URLs of the stored ring (tests).
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    pub(crate) fn ring_workers(&self) -> Vec<String> {
+        self.ring.read().unwrap().workers.clone()
     }
 
     /// Find the worker for a given hash key using consistent hashing
-    fn find_worker_by_hash(&self, hash_key: &str) -> Option<String> {
+    fn find_worker_by_hash(ring: &HashRing, hash_key: &str) -> Option<String> {
         let hash_value = Self::fbi_hash(hash_key);
 
-        let ring = self.hash_ring.read().unwrap();
+        let ring = &ring.ring;
         if ring.is_empty() {
             return None;
         }
@@ -338,7 +349,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
         }
 
         // Update hash ring if needed
-        self.update_hash_ring(workers);
+        let ring = self.ring_for(workers);
 
         // Extract hash key with priority: headers > body > fallback
         let hash_key = hash_key::extract_hash_key(request_text, headers);
@@ -356,7 +367,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
         info!("CONSISTENT_HASH_DEBUG: Extracted hash key: {}", hash_key);
 
         // Find target worker using consistent hashing
-        let target_worker_url = match self.find_worker_by_hash(&hash_key) {
+        let target_worker_url = match Self::find_worker_by_hash(&ring, &hash_key) {
             Some(url) => {
                 info!(
                     "CONSISTENT_HASH_DEBUG: Hash key '{}' mapped to worker: {}",
@@ -466,19 +477,16 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
 
     fn reset(&self) {
         // Clear the hash ring and force rebuild on next request
-        {
-            let mut ring = self.hash_ring.write().unwrap();
-            ring.clear();
-        }
-        {
-            let mut current = self.current_workers.write().unwrap();
-            current.clear();
-        }
+        *self.ring.write().unwrap() = Arc::default();
         info!("Consistent hash policy reset - hash ring cleared");
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn rebuild_pool(&self, workers: &[Arc<dyn Worker>]) {
+        self.ring_for(workers);
     }
 
     fn select_worker_pair_with_headers(
@@ -511,6 +519,69 @@ mod tests {
     use super::*;
     use crate::core::BasicWorker;
     use crate::core::WorkerType;
+
+    /// A selection uses the ring of its own worker slice even while other
+    /// threads rebuild the shared ring for a different slice, so it equals
+    /// what a fresh policy picks for that slice.
+    #[test]
+    fn selection_never_reads_a_ring_built_for_another_pool() {
+        let pool = |urls: &[&str]| -> Vec<Arc<dyn Worker>> {
+            urls.iter()
+                .map(|u| Arc::new(BasicWorker::new(u.to_string(), WorkerType::Decode)) as _)
+                .collect()
+        };
+        let pools = [
+            pool(&[
+                "http://a:1@0",
+                "http://a:1@1",
+                "http://b:1@0",
+                "http://b:1@1",
+            ]),
+            pool(&[
+                "http://b:1@0",
+                "http://b:1@1",
+                "http://c:1@0",
+                "http://c:1@1",
+            ]),
+        ];
+        let headers =
+            |k: usize| -> RequestHeaders { [("x-session-id".to_string(), format!("s{k}"))].into() };
+        let reference: Vec<Vec<usize>> = pools
+            .iter()
+            .map(|workers| {
+                let fresh = ConsistentHashPolicy::new();
+                (0..200)
+                    .map(|k| {
+                        fresh
+                            .select_worker_with_headers(workers, None, Some(&headers(k)))
+                            .unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        let shared = Arc::new(ConsistentHashPolicy::new());
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let (shared, pools, reference) = (shared.clone(), pools.clone(), reference.clone());
+                std::thread::spawn(move || {
+                    for round in 0..50 {
+                        let which = (t + round) % 2;
+                        for k in 0..200 {
+                            let got = shared.select_worker_with_headers(
+                                &pools[which],
+                                None,
+                                Some(&headers(k)),
+                            );
+                            assert_eq!(got, Some(reference[which][k]), "pool {which} key {k}");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
 
     #[test]
     fn test_fbi_hash_consistency() {

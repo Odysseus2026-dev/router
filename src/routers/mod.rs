@@ -53,6 +53,17 @@ pub trait RouterTrait: Send + Sync + Debug + WorkerManagement {
         None
     }
 
+    /// `GET /pd/membership`; `None` (and no route) unless runtime P/D
+    /// membership is on.
+    fn pd_membership(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// `POST /pd/membership`.
+    async fn update_pd_membership(&self, _body: serde_json::Value) -> Response {
+        StatusCode::NOT_FOUND.into_response()
+    }
+
     /// Route a health check request
     async fn health(&self, req: Request<Body>) -> Response;
 

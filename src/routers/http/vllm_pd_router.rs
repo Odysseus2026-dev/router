@@ -3,8 +3,14 @@
 use super::dp_utils;
 use super::logprobs_merge;
 use super::pd_cached_tokens;
+use super::pd_membership::{
+    self, base_urls, canonical_url, membership_config_from_env, EngineFacts, Member,
+    MembershipConfig, MembershipError, MembershipRequest, PdMembership,
+    PD_MEMBERSHIP_BOOTSTRAP_ENV, PD_MEMBERSHIP_ENV, PD_MEMBERSHIP_REVISION_ENV,
+    PD_MEMBERSHIP_REVISION_HEADER,
+};
 use super::pd_program_adapter::{self, PdProgramRuntime};
-use super::pd_router::PdRouterBase;
+use super::pd_router::{build_dp_workers, PdRouterBase};
 use super::pd_types::{error_chain, PDRouterError, PdAttempt, PdEndpoint, PdRequestContext};
 use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
 use super::usage_merge;
@@ -29,7 +35,7 @@ use axum::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::sync::{Mutex, OwnedSemaphorePermit};
@@ -62,6 +68,7 @@ struct ConcurrentDispatch {
     prefill_worker: Arc<dyn Worker>,
     decode_worker: Arc<dyn Worker>,
     request_id: String,
+    membership_revision: Option<u64>,
 }
 
 /// Environment switch (default off): dispatch the P and D legs of a Mooncake
@@ -140,6 +147,9 @@ pub struct VllmPDRouter {
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
     grpc_frontend: crate::backend::EngineFrontend,
+    /// Runtime P/D membership (`VLLM_ROUTER_PD_MEMBERSHIP=1`); `None` keeps the
+    /// startup pools and sends no membership header.
+    membership: Option<PdMembership>,
 }
 
 /// Transfer ID prefix used by MoRI-IO to correlate prefill and decode legs.
@@ -378,9 +388,9 @@ impl VllmPDRouter {
     async fn query_mooncake_bootstrap(
         client: &reqwest::Client,
         bootstrap_addr: &str,
+        max_retries: u32,
     ) -> Result<HashMap<usize, String>, String> {
         let url = format!("{}/query", bootstrap_addr);
-        let max_retries = 30;
         let mut backoff_secs = 1u64;
 
         for attempt in 1..=max_retries {
@@ -1253,6 +1263,7 @@ impl VllmPDRouter {
                 headers,
                 attempt.clone(),
                 Some(permit),
+                None,
             )
             .await;
         Some(match result {
@@ -1448,6 +1459,7 @@ impl VllmPDRouter {
                 path,
                 headers,
                 attempt.clone(),
+                None,
                 None,
             )
             .await
@@ -1653,6 +1665,7 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
         attempt: PdAttempt,
         prefill_permit: Option<OwnedSemaphorePermit>,
+        membership_revision: Option<u64>,
     ) -> Result<Response, PDRouterError> {
         debug!("ENTERED process_vllm_two_stage_request method");
         let start_time = Instant::now();
@@ -1709,6 +1722,7 @@ impl VllmPDRouter {
                         prefill_worker,
                         decode_worker,
                         request_id,
+                        membership_revision,
                     },
                     path,
                     headers,
@@ -1805,6 +1819,10 @@ impl VllmPDRouter {
         // Add X-data-parallel-rank header using shared utilities
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
+        if let Some(revision) = membership_revision {
+            prefill_request_builder =
+                prefill_request_builder.header(PD_MEMBERSHIP_REVISION_HEADER, revision.to_string());
+        }
 
         let prefill_response = otel_http::send_client_request(
             prefill_request_builder.json(&prefill_request),
@@ -1965,6 +1983,10 @@ impl VllmPDRouter {
         // Add X-data-parallel-rank header using shared utilities
         decode_request_builder =
             dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
+        if let Some(revision) = membership_revision {
+            decode_request_builder =
+                decode_request_builder.header(PD_MEMBERSHIP_REVISION_HEADER, revision.to_string());
+        }
 
         attempt.begin_decode();
         let decode_response = match otel_http::send_client_request(
@@ -2328,6 +2350,7 @@ impl VllmPDRouter {
             prefill_worker,
             decode_worker,
             request_id,
+            membership_revision,
         } = dispatch;
         let prefill_base_url = prefill_worker.base_url().to_string();
         let prefill_dp_rank = prefill_worker.dp_rank();
@@ -2350,6 +2373,9 @@ impl VllmPDRouter {
                 .header("X-Request-Id", request_id.as_str());
             if mooncake {
                 builder = builder.header(PD_DISPATCH_HEADER, "concurrent");
+            }
+            if let Some(revision) = membership_revision {
+                builder = builder.header(PD_MEMBERSHIP_REVISION_HEADER, revision.to_string());
             }
             dp_utils::add_dp_rank_header(builder, rank)
         };
@@ -2404,7 +2430,24 @@ impl VllmPDRouter {
                         (prefill, None)
                     }
                 }
-                decode = &mut decode_fut => (prefill_fut.await, Some(decode)),
+                decode = &mut decode_fut => {
+                    let refused = membership_revision.is_some()
+                        && matches!(&decode, Ok(r) if r.status() == StatusCode::CONFLICT);
+                    if refused {
+                        // The D engine refused the role: the request is
+                        // retried as a whole, so do not wait for the P leg;
+                        // it is dropped (its engine aborts it) on return.
+                        attempt.finish_prefill();
+                        attempt.finish_decode();
+                        self.stop_profiling(&prefill_base_url).await;
+                        self.stop_profiling(&decode_base_url).await;
+                        let decode = decode.expect("matched Ok above");
+                        let status = decode.status();
+                        let body = decode.bytes().await.unwrap_or_default();
+                        return Ok((status, body).into_response());
+                    }
+                    (prefill_fut.await, Some(decode))
+                }
             }
         } else {
             let (prefill, decode) = tokio::join!(prefill_fut, decode_fut);
@@ -2524,6 +2567,12 @@ impl VllmPDRouter {
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
+        let env = |name: &str| std::env::var(name).ok();
+        let membership_config = membership_config_from_env(
+            env(PD_MEMBERSHIP_ENV).as_deref(),
+            env(PD_MEMBERSHIP_BOOTSTRAP_ENV).as_deref(),
+            env(PD_MEMBERSHIP_REVISION_ENV).as_deref(),
+        )?;
         let mooncake_concurrent = mooncake_concurrent_from_env(
             std::env::var(MOONCAKE_CONCURRENT_ENV).ok().as_deref(),
             kv_connector,
@@ -2537,6 +2586,11 @@ impl VllmPDRouter {
         let http_client = ctx.client.clone();
 
         if let Some(ref addr) = discovery_address {
+            if membership_config.is_some() {
+                return Err(format!(
+                    "{PD_MEMBERSHIP_ENV}=1 needs static --prefill/--decode, not service discovery"
+                ));
+            }
             // Discovery mode
             info!(
                 "VllmPDRouter::new called in discovery mode with address: {}",
@@ -2585,6 +2639,7 @@ impl VllmPDRouter {
                 mooncake_concurrent,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend: crate::backend::EngineFrontend::new(),
+                membership: None,
             })
         } else {
             // Direct URL mode (same as PdRouterBase)
@@ -2657,7 +2712,7 @@ impl VllmPDRouter {
                         "Querying Mooncake bootstrap at {} for prefill {}",
                         bootstrap_addr, base_url
                     );
-                    match Self::query_mooncake_bootstrap(&http_client, &bootstrap_addr).await {
+                    match Self::query_mooncake_bootstrap(&http_client, &bootstrap_addr, 30).await {
                         Ok(dp_engine_ids) => {
                             info!(
                                 "Got Mooncake engine_ids for {}: {:?}",
@@ -2685,6 +2740,31 @@ impl VllmPDRouter {
                     .await;
             }
 
+            let membership = match membership_config {
+                None => None,
+                Some(config) => {
+                    let refusal = if program_runtime.is_some() {
+                        Some("Program scheduling")
+                    } else if !grpc_workers.is_empty() {
+                        Some("grpc:// workers")
+                    } else if ctx.router_config.epd.is_some() {
+                        Some("an encoder stage")
+                    } else {
+                        None
+                    };
+                    let membership = Self::start_membership(
+                        config,
+                        &pd_router,
+                        &prefill_urls,
+                        refusal,
+                        ctx,
+                        &mooncake_prefill_info,
+                    )
+                    .await?;
+                    Some(membership)
+                }
+            };
+
             Ok(Self {
                 epd: ctx
                     .router_config
@@ -2706,6 +2786,7 @@ impl VllmPDRouter {
                 mooncake_concurrent,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
+                membership,
             })
         }
     }
@@ -2773,6 +2854,21 @@ impl VllmPDRouter {
 impl RouterTrait for VllmPDRouter {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn pd_membership(&self) -> Option<Value> {
+        self.membership_snapshot()
+    }
+
+    async fn update_pd_membership(&self, body: Value) -> Response {
+        let request = match serde_json::from_value::<MembershipRequest>(body) {
+            Ok(request) => request,
+            Err(error) => return MembershipError::bad_request(error.to_string()).into_response(),
+        };
+        match self.apply_membership(request).await {
+            Ok(revision) => axum::Json(json!({ "revision": revision })).into_response(),
+            Err(error) => error.into_response(),
+        }
     }
 
     async fn health(&self, req: Request<Body>) -> Response {
@@ -3082,15 +3178,40 @@ impl RouterTrait for VllmPDRouter {
         if self.use_discovery {
             // Discovery mode - use vLLM-specific two-stage processing
             self.process_vllm_request(request_json, path, headers).await
+        } else if self.membership.is_some() {
+            // An engine answers 409 when it no longer serves the role or the
+            // membership revision it was picked for: retry once on the
+            // current pools, then surface the 409.
+            let response = self.route_static(request_json.clone(), path, headers).await;
+            if response.status() != StatusCode::CONFLICT {
+                return response;
+            }
+            drop(response);
+            pd_membership::record_engine_conflict_retry();
+            warn!("P/D leg answered 409; retrying once on the current membership");
+            self.route_static(request_json, path, headers).await
         } else {
+            self.route_static(request_json, path, headers).await
+        }
+    }
+}
+
+impl VllmPDRouter {
+    /// Static pools: one admission and dispatch, on one snapshot of the pools.
+    async fn route_static(
+        &self,
+        request_json: Value,
+        path: &str,
+        headers: Option<&HeaderMap>,
+    ) -> Response {
+        {
             // Direct URL mode - use worker registry, filtered by availability
-            let all_prefill = self.pd_router.worker_registry.get_prefill_workers();
+            let (all_prefill, all_decode, membership_revision) = self.snapshot_pools();
             let prefill_workers: Vec<Arc<dyn Worker>> = all_prefill
                 .iter()
                 .filter(|w| w.is_available())
                 .cloned()
                 .collect();
-            let all_decode = self.pd_router.worker_registry.get_decode_workers();
             let decode_workers: Vec<Arc<dyn Worker>> = all_decode
                 .iter()
                 .filter(|w| w.is_available())
@@ -3150,6 +3271,7 @@ impl RouterTrait for VllmPDRouter {
                     headers,
                     attempt.clone(),
                     None,
+                    membership_revision,
                 )
                 .await
             {
@@ -3170,6 +3292,387 @@ impl RouterTrait for VllmPDRouter {
             }
         }
     }
+
+    /// Both pools from one registry state, and the revision they belong to.
+    /// With runtime membership on, the read guard keeps an update from landing
+    /// between the two reads; it is released before any await.
+    fn snapshot_pools(&self) -> (Vec<Arc<dyn Worker>>, Vec<Arc<dyn Worker>>, Option<u64>) {
+        let guard = self.membership.as_ref().map(|m| m.revision.read());
+        let registry = &self.pd_router.worker_registry;
+        let (prefill, decode) = (
+            registry.get_prefill_workers(),
+            registry.get_decode_workers(),
+        );
+        (prefill, decode, guard.map(|revision| *revision))
+    }
+
+    fn membership_pools(&self, membership: &PdMembership) -> (u64, Vec<String>, Vec<String>) {
+        let revision = membership.revision.read();
+        let registry = &self.pd_router.worker_registry;
+        (
+            *revision,
+            base_urls(&registry.get_prefill_workers()),
+            base_urls(&registry.get_decode_workers()),
+        )
+    }
+
+    /// `GET /pd/membership`; `None` when runtime membership is off.
+    pub fn membership_snapshot(&self) -> Option<Value> {
+        let (revision, prefill, decode) = self.membership_pools(self.membership.as_ref()?);
+        Some(json!({ "revision": revision, "prefill": prefill, "decode": decode }))
+    }
+
+    /// Startup half of runtime membership: refuse setups whose pools change
+    /// elsewhere or whose policies keep per-worker state this patch does not
+    /// maintain, record every engine's DP size and bootstrap port, and query
+    /// the bootstrap of every engine that is not a `--prefill` (those were
+    /// queried above), so a later join only makes a cached engine routable.
+    async fn start_membership(
+        config: MembershipConfig,
+        pd_router: &PdRouterBase,
+        prefill_urls: &[(String, Option<u16>)],
+        refusal: Option<&str>,
+        ctx: &Arc<crate::server::AppContext>,
+        mooncake_prefill_info: &Mutex<HashMap<String, MooncakePrefillInfo>>,
+    ) -> Result<PdMembership, String> {
+        let refuse = |why: String| format!("{PD_MEMBERSHIP_ENV}=1: {why}");
+        let rc = &ctx.router_config;
+        if !matches!(rc.kv_connector, KvConnector::Mooncake) {
+            return Err(refuse("requires --kv-connector mooncake".into()));
+        }
+        let refusal = refusal
+            .or(rc
+                .discovery
+                .is_some()
+                .then_some("Kubernetes service discovery"))
+            .or(rc.enable_igw.then_some("--enable-igw"));
+        if let Some(why) = refusal {
+            return Err(refuse(format!("not supported with {why}")));
+        }
+        let policies = [
+            pd_router.policy_registry.get_prefill_policy(),
+            pd_router.policy_registry.get_decode_policy(),
+        ];
+        for policy in &policies {
+            if !matches!(
+                policy.name(),
+                "consistent_hash" | "sticky_least_loaded" | "round_robin" | "random"
+            ) {
+                return Err(refuse(format!(
+                    "{} P/D policy not supported",
+                    policy.name()
+                )));
+            }
+        }
+        let registry = &pd_router.worker_registry;
+        let (prefill, decode) = (
+            registry.get_prefill_workers(),
+            registry.get_decode_workers(),
+        );
+        let mut engines: HashMap<String, EngineFacts> = HashMap::new();
+        let mut workers_per_url: HashMap<String, usize> = HashMap::new();
+        for worker in prefill.iter().chain(&decode) {
+            let url = canonical_url(worker.base_url()).map_err(refuse)?;
+            if url != worker.base_url() {
+                return Err(refuse(format!(
+                    "{:?}: expected exactly {url:?}",
+                    worker.base_url()
+                )));
+            }
+            *workers_per_url.entry(url.clone()).or_default() += 1;
+            engines.entry(url).or_default().dp_size = Some(worker.dp_size().unwrap_or(1));
+        }
+        for (url, facts) in &engines {
+            if facts.dp_size != workers_per_url.get(url).copied() {
+                return Err(refuse(format!(
+                    "{url}: every DP rank must be routed (no @rank URLs)"
+                )));
+            }
+        }
+        let prefill_set: HashSet<String> = base_urls(&prefill).into_iter().collect();
+        if let Some(both) = base_urls(&decode)
+            .iter()
+            .find(|url| prefill_set.contains(*url))
+        {
+            return Err(refuse(format!("{both} is both a prefill and a decode")));
+        }
+        for (url, port) in prefill_urls {
+            let url = canonical_url(url).map_err(refuse)?;
+            engines.entry(url).or_default().bootstrap_port = Some(port.unwrap_or(8998));
+        }
+        for (url, port) in config.bootstrap_ports {
+            let known = mooncake_prefill_info.lock().await.contains_key(&url);
+            let facts = engines.entry(url.clone()).or_default();
+            facts.bootstrap_port = Some(port);
+            if known {
+                continue;
+            }
+            let bootstrap_addr = mooncake_bootstrap_addr(&url, port);
+            let ids = Self::query_mooncake_bootstrap(&ctx.client, &bootstrap_addr, 30).await?;
+            // An engine in neither pool: its bootstrap lists every DP rank.
+            let dp_size = *facts.dp_size.get_or_insert(ids.len());
+            if !(0..dp_size).all(|rank| ids.contains_key(&rank)) {
+                return Err(refuse(format!(
+                    "{url}: bootstrap ranks {ids:?}, DP {dp_size}"
+                )));
+            }
+            info!("Membership: cached Mooncake engine_ids for {url}: {ids:?}");
+            mooncake_prefill_info.lock().await.insert(
+                url,
+                MooncakePrefillInfo {
+                    bootstrap_addr,
+                    dp_engine_ids: ids,
+                },
+            );
+        }
+        let health_config = crate::core::HealthConfig {
+            timeout_secs: rc.health_check.timeout_secs,
+            check_interval_secs: rc.health_check.check_interval_secs,
+            endpoint: rc.health_check.endpoint.clone(),
+            failure_threshold: rc.health_check.failure_threshold,
+            success_threshold: rc.health_check.success_threshold,
+        };
+        warn!(
+            "Runtime P/D membership on ({PD_MEMBERSHIP_ENV}=1): revision {}, {} engine(s) known",
+            config.initial_revision,
+            engines.len()
+        );
+        Ok(PdMembership::new(
+            config.initial_revision,
+            engines,
+            health_config,
+        ))
+    }
+
+    /// DP size of a joining engine: recorded at startup or on an earlier
+    /// join, else what its `/metrics` reports (cached), else the configured
+    /// size (not cached, so the next join probes again).
+    async fn membership_dp_size(&self, membership: &PdMembership, url: &str) -> usize {
+        let known = membership.engines.lock().get(url).and_then(|f| f.dp_size);
+        if let Some(dp_size) = known {
+            return dp_size;
+        }
+        match dp_utils::probe_dp_size(&self.http_client, url).await {
+            Some(dp_size) => {
+                membership
+                    .engines
+                    .lock()
+                    .entry(url.to_string())
+                    .or_default()
+                    .dp_size = Some(dp_size);
+                dp_size
+            }
+            None => self.intra_node_data_parallel_size.max(1),
+        }
+    }
+
+    /// A P is routable only once the Mooncake table holds an engine_id for
+    /// each of its DP ranks at its current bootstrap address: use the cached
+    /// `/query` answer, else query now. Returns the bootstrap port used.
+    async fn ensure_mooncake_bootstrap(
+        &self,
+        membership: &PdMembership,
+        member: &Member,
+        dp_size: usize,
+    ) -> Result<u16, MembershipError> {
+        let complete = |ids: &HashMap<usize, String>| (0..dp_size).all(|r| ids.contains_key(&r));
+        let known_port = membership
+            .engines
+            .lock()
+            .get(&member.url)
+            .and_then(|f| f.bootstrap_port);
+        let port = member.bootstrap_port.or(known_port);
+        let cached = self
+            .mooncake_prefill_info
+            .lock()
+            .await
+            .get(&member.url)
+            .filter(|info| complete(&info.dp_engine_ids))
+            .map(|info| info.bootstrap_addr.clone());
+        if let (Some(addr), false) = (&cached, member.refresh_bootstrap) {
+            match port {
+                Some(port) if *addr != mooncake_bootstrap_addr(&member.url, port) => {}
+                Some(port) => return Ok(port),
+                None => {
+                    let port = url::Url::parse(addr).ok().and_then(|u| u.port());
+                    return Ok(port.unwrap_or(8998));
+                }
+            }
+        }
+        let Some(port) = port else {
+            return Err(MembershipError::bad_request(format!(
+                "{}: no bootstrap port known; pass {{\"url\", \"bootstrap_port\"}}",
+                member.url
+            )));
+        };
+        let bootstrap_addr = mooncake_bootstrap_addr(&member.url, port);
+        let attempts = pd_membership::POST_BOOTSTRAP_ATTEMPTS;
+        let ids = Self::query_mooncake_bootstrap(&self.http_client, &bootstrap_addr, attempts)
+            .await
+            .map_err(MembershipError::unavailable)?;
+        if !complete(&ids) {
+            return Err(MembershipError::unavailable(format!(
+                "{}: bootstrap {bootstrap_addr} answered ranks {:?}, expected 0..{dp_size}",
+                member.url,
+                ids.keys().collect::<Vec<_>>()
+            )));
+        }
+        // Not routable yet unless it already is (a refresh): the swap below
+        // is what makes a joining P selectable.
+        self.mooncake_prefill_info.lock().await.insert(
+            member.url.clone(),
+            MooncakePrefillInfo {
+                bootstrap_addr,
+                dp_engine_ids: ids,
+            },
+        );
+        Ok(port)
+    }
+
+    /// `POST /pd/membership`: replace both pools at once. Everything that can
+    /// fail or wait (validation, revision check, bootstrap and DP probes,
+    /// building workers) happens first; the swap itself runs under the write
+    /// guard without awaiting, so admission sees the old pools or the new
+    /// ones, never a mix. Requests already admitted keep their workers.
+    /// Mooncake entries are never dropped: an admitted request may still look
+    /// up its P, and engine ids are stable for an engine's life.
+    pub async fn apply_membership(
+        &self,
+        request: MembershipRequest,
+    ) -> Result<u64, MembershipError> {
+        let Some(membership) = self.membership.as_ref() else {
+            return Err(MembershipError::bad_request(format!(
+                "{PD_MEMBERSHIP_ENV} is off"
+            )));
+        };
+        let (expected, prefill, decode) = request.validate()?;
+        let _update = membership.update.lock().await;
+        let (current, old_prefill, old_decode) = self.membership_pools(membership);
+        if expected != current {
+            return Err(MembershipError::conflict(expected, current));
+        }
+        let set = |urls: Vec<&String>| urls.into_iter().cloned().collect::<HashSet<String>>();
+        let (old_p, old_d) = (
+            set(old_prefill.iter().collect()),
+            set(old_decode.iter().collect()),
+        );
+        let new_p = set(prefill.iter().map(|m| &m.url).collect());
+        let new_d = set(decode.iter().map(|m| &m.url).collect());
+        // A P whose bootstrap must be (re-)queried although it stays a P.
+        let requery = |member: &Member| {
+            let known = membership
+                .engines
+                .lock()
+                .get(&member.url)
+                .and_then(|f| f.bootstrap_port);
+            member.refresh_bootstrap || member.bootstrap_port.is_some_and(|p| Some(p) != known)
+        };
+        let refresh = prefill.iter().any(&requery);
+        if old_p == new_p && old_d == new_d && !refresh {
+            pd_membership::record_update("unchanged");
+            return Ok(current);
+        }
+        // Engine facts learnt here are recorded only if the swap happens.
+        let mut learnt: Vec<(String, EngineFacts)> = Vec::new();
+        let mut joining: Vec<Arc<dyn Worker>> = Vec::new();
+        let (mut joining_prefill, mut joining_decode) = (Vec::new(), Vec::new());
+        let members = prefill.iter().map(|m| (m, false));
+        for (member, is_decode) in members.chain(decode.iter().map(|m| (m, true))) {
+            let old = if is_decode { &old_d } else { &old_p };
+            let joins = !old.contains(&member.url);
+            if !joins && (is_decode || !requery(member)) {
+                continue;
+            }
+            let dp_size = self.membership_dp_size(membership, &member.url).await;
+            let (worker_type, bootstrap_port) = if is_decode {
+                (WorkerType::Decode, member.bootstrap_port)
+            } else {
+                let port = self
+                    .ensure_mooncake_bootstrap(membership, member, dp_size)
+                    .await?;
+                let bootstrap_port = Some(port);
+                (WorkerType::Prefill { bootstrap_port }, bootstrap_port)
+            };
+            learnt.push((
+                member.url.clone(),
+                EngineFacts {
+                    bootstrap_port,
+                    dp_size: Some(dp_size),
+                },
+            ));
+            if joins {
+                let workers = build_dp_workers(
+                    &member.url,
+                    dp_size,
+                    worker_type,
+                    &self.pd_router.circuit_breaker_config,
+                    Some(&membership.health_config),
+                );
+                let urls = workers.iter().map(|w| w.url().to_string());
+                if is_decode {
+                    joining_decode.extend(urls);
+                } else {
+                    joining_prefill.extend(urls);
+                }
+                joining.extend(workers);
+            }
+        }
+        let prefill_policy = self.policy_registry.get_prefill_policy();
+        let decode_policy = self.policy_registry.get_decode_policy();
+        let registry = &self.pd_router.worker_registry;
+        let revision = {
+            let mut revision = membership.revision.write();
+            if *revision != current {
+                // Unreachable while only this function, under `update`,
+                // moves the revision; kept so a future writer cannot slip in.
+                return Err(MembershipError::conflict(expected, *revision));
+            }
+            let mut gone_prefill = Vec::new();
+            for url in old_prefill.iter().filter(|url| !new_p.contains(*url)) {
+                gone_prefill.extend(self.pd_router.unregister_base_url(url, false));
+            }
+            let mut gone_decode = Vec::new();
+            for url in old_decode.iter().filter(|url| !new_d.contains(*url)) {
+                gone_decode.extend(self.pd_router.unregister_base_url(url, true));
+            }
+            // Joining URLs too: an admission that snapshotted before an earlier
+            // removal may have re-pinned a session to this URL since.
+            gone_prefill.extend(joining_prefill);
+            gone_decode.extend(joining_decode);
+            prefill_policy.purge_workers(&gone_prefill);
+            decode_policy.purge_workers(&gone_decode);
+            for worker in joining {
+                self.pd_router.register_and_notify(worker);
+            }
+            prefill_policy.rebuild_pool(&registry.get_prefill_workers());
+            decode_policy.rebuild_pool(&registry.get_decode_workers());
+            let mut engines = membership.engines.lock();
+            for (url, facts) in learnt {
+                let entry = engines.entry(url).or_default();
+                entry.dp_size = facts.dp_size;
+                entry.bootstrap_port = facts.bootstrap_port.or(entry.bootstrap_port);
+            }
+            *revision += 1;
+            *revision
+        };
+        pd_membership::record_update("applied");
+        warn!(
+            "P/D membership revision {current} -> {revision}: prefill {:?}, decode {:?}",
+            prefill.iter().map(|m| &m.url).collect::<Vec<_>>(),
+            decode.iter().map(|m| &m.url).collect::<Vec<_>>()
+        );
+        Ok(revision)
+    }
+}
+
+/// Mooncake bootstrap address of an engine (`scheme://host:port`), as startup
+/// derives it for `--prefill`: the engine's host, the bootstrap port.
+fn mooncake_bootstrap_addr(url: &str, port: u16) -> String {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    format!("http://{host}:{port}")
 }
 
 // Delegate WorkerManagement to the underlying PdRouterBase
@@ -3180,6 +3683,12 @@ impl WorkerManagement for VllmPDRouter {
     }
 
     fn remove_worker(&self, worker_url: &str) {
+        if self.membership.is_some() {
+            // One rank at a time, outside the revision: it would break the
+            // whole-engine, revisioned pools. POST /pd/membership instead.
+            error!("remove_worker({worker_url}) refused: {PD_MEMBERSHIP_ENV}=1 owns the P/D pools");
+            return;
+        }
         self.evict_nixl_info(worker_url);
         self.pd_router.remove_worker(worker_url);
     }
@@ -3188,6 +3697,10 @@ impl WorkerManagement for VllmPDRouter {
         self.pd_router.get_worker_urls()
     }
 }
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "pd_membership_tests.rs"]
+mod membership_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {

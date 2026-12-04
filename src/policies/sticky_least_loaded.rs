@@ -311,6 +311,24 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
         }
     }
 
+    fn purge_workers(&self, worker_urls: &[String]) {
+        let gone: std::collections::HashSet<&str> =
+            worker_urls.iter().map(String::as_str).collect();
+        let mut state = self.state.lock().unwrap();
+        let before = state.sessions.len();
+        state
+            .sessions
+            .retain(|_, entry| !gone.contains(entry.worker_url.as_str()));
+        state
+            .active_counts
+            .retain(|url, _| !gone.contains(url.as_str()));
+        info!(
+            "SLL: purged {} session pin(s) of {} removed replica(s)",
+            before - state.sessions.len(),
+            worker_urls.len()
+        );
+    }
+
     fn name(&self) -> &'static str {
         "sticky_least_loaded"
     }

@@ -414,7 +414,7 @@ pub struct PdRouterBase {
 }
 
 /// Build the workers backing one server URL, one per engine the server fronts.
-fn build_dp_workers(
+pub(super) fn build_dp_workers(
     url: &str,
     dp_size: usize,
     worker_type: WorkerType,
@@ -871,7 +871,7 @@ impl PdRouterBase {
     }
 
     /// Register a worker and notify the policy registry.
-    fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
+    pub(super) fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
         self.worker_registry.register(worker_arc.clone());
         let model_id = worker_arc.model_id();
         let policy = self.policy_registry.on_worker_added(model_id, None);
@@ -884,6 +884,41 @@ impl PdRouterBase {
                 cache_aware.init_workers(&model_workers);
             }
         }
+    }
+
+    /// Runtime P/D membership: remove every worker of `base_url` in one pool,
+    /// notifying the policies as the removal endpoints do. Synchronous: it runs
+    /// under the membership write guard. Returns the removed worker URLs.
+    pub(super) fn unregister_base_url(&self, base_url: &str, decode: bool) -> Vec<String> {
+        let workers = if decode {
+            self.worker_registry.get_decode_workers()
+        } else {
+            self.worker_registry.get_prefill_workers()
+        };
+        let mut removed = Vec::new();
+        for worker in workers.iter().filter(|w| w.base_url() == base_url) {
+            let url = worker.url().to_string();
+            if self.worker_registry.remove_by_url(&url).is_none() {
+                continue;
+            }
+            if decode {
+                if let Some(kv) = kv_aware_ops(self.policy_registry.get_decode_policy().as_ref()) {
+                    kv.unregister_worker(&url);
+                }
+            }
+            let model_id = worker.model_id();
+            self.policy_registry.on_worker_removed(model_id);
+            if let Some(policy) = self.policy_registry.get_policy(model_id) {
+                if let Some(cache_aware) = policy
+                    .as_any()
+                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                {
+                    cache_aware.remove_worker_by_url(&url);
+                }
+            }
+            removed.push(url);
+        }
+        removed
     }
 
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {

@@ -35,8 +35,27 @@ pub async fn discover_dp_size(
 ) -> usize {
     let fallback_dp_size = fallback_dp_size.max(1);
     let (base_url, _) = parse_worker_url(worker_url);
+    match probe_dp_size(client, worker_url).await {
+        Some(dp_size) => {
+            info!("Worker {} reports {} engine(s)", base_url, dp_size);
+            dp_size
+        }
+        None => {
+            info!(
+                "Worker {} reports no engine metrics; assuming {} engine(s)",
+                base_url, fallback_dp_size
+            );
+            fallback_dp_size
+        }
+    }
+}
+
+/// The engine count a worker reports on `/metrics`; `None` when it reports
+/// none or cannot be reached.
+pub async fn probe_dp_size(client: &reqwest::Client, worker_url: &str) -> Option<usize> {
+    let (base_url, _) = parse_worker_url(worker_url);
     if crate::backend::is_grpc_url(&base_url) {
-        return fallback_dp_size;
+        return None;
     }
     // /metrics sits outside vLLM's authenticated path prefixes.
     let metrics_url = format!("{}/metrics", base_url.trim_end_matches('/'));
@@ -56,20 +75,7 @@ pub async fn discover_dp_size(
             None
         }
     };
-
-    match body.as_deref().and_then(count_engine_labels) {
-        Some(dp_size) => {
-            info!("Worker {} reports {} engine(s)", base_url, dp_size);
-            dp_size
-        }
-        None => {
-            info!(
-                "Worker {} reports no engine metrics; assuming {} engine(s)",
-                base_url, fallback_dp_size
-            );
-            fallback_dp_size
-        }
-    }
+    body.as_deref().and_then(count_engine_labels)
 }
 
 /// Given a list of worker URLs, expand them into DP-aware URLs
