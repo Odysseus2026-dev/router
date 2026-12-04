@@ -64,6 +64,38 @@ struct ConcurrentDispatch {
     request_id: String,
 }
 
+/// Environment switch (default off): dispatch the P and D legs of a Mooncake
+/// request concurrently. The Mooncake connector accepts a D pull that arrives
+/// before P finishes (P parks it until the KV is ready); D's
+/// `kv_transfer_params` depend only on P's bootstrap info, not on P's reply.
+pub const MOONCAKE_CONCURRENT_ENV: &str = "VLLM_ROUTER_MOONCAKE_CONCURRENT";
+/// Header sent on both legs of a concurrent Mooncake dispatch, so the workers
+/// can check the dispatch mode they were configured for.
+pub const PD_DISPATCH_HEADER: &str = "x-vllm-router-pd-dispatch";
+
+/// Parse `VLLM_ROUTER_MOONCAKE_CONCURRENT`: unset/""/0/false = off, 1/true = on;
+/// anything else, or "on" with another connector, is a startup error.
+fn mooncake_concurrent_from_env(
+    value: Option<&str>,
+    kv_connector: KvConnector,
+) -> Result<bool, String> {
+    let on = match value.map(str::trim) {
+        None | Some("") | Some("0") | Some("false") => false,
+        Some("1") | Some("true") => true,
+        Some(other) => {
+            return Err(format!(
+                "{MOONCAKE_CONCURRENT_ENV}={other:?}: expected one of 0, 1, false, true"
+            ))
+        }
+    };
+    if on && !matches!(kv_connector, KvConnector::Mooncake) {
+        return Err(format!(
+            "{MOONCAKE_CONCURRENT_ENV}=1 requires --kv-connector mooncake (got {kv_connector:?})"
+        ));
+    }
+    Ok(on)
+}
+
 /// Terminal 503 for a Program turn whose bound endpoints could not be dispatched.
 /// The Program reservation is settled as a failure so the next turn can re-admit.
 fn program_unavailable(
@@ -102,6 +134,8 @@ pub struct VllmPDRouter {
     kv_connector: KvConnector,
     /// Mooncake bootstrap info: prefill base_url -> MooncakePrefillInfo
     mooncake_prefill_info: Arc<Mutex<HashMap<String, MooncakePrefillInfo>>>,
+    /// Mooncake: dispatch P and D concurrently (`VLLM_ROUTER_MOONCAKE_CONCURRENT`).
+    mooncake_concurrent: bool,
     /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
@@ -2223,7 +2257,7 @@ impl VllmPDRouter {
                 .get_nixl_push_identity(&prefill_base_url, prefill_dp_rank)
                 .is_some(),
             KvConnector::MoriIO => self.moriio_transfer_mode() == Some(MoriIOTransferMode::Write),
-            KvConnector::Mooncake => false,
+            KvConnector::Mooncake => self.mooncake_concurrent,
         };
         if !concurrent {
             return None;
@@ -2251,7 +2285,7 @@ impl VllmPDRouter {
                 obj.remove("ec_transfer_params");
             }
         }
-        decode_request["kv_transfer_params"] = self
+        let Some(decode_params) = self
             .build_decode_kv_transfer_params(
                 &prefill_base_url,
                 None,
@@ -2260,7 +2294,18 @@ impl VllmPDRouter {
                 prefill_dp_rank.map(|rank| rank as u32),
                 Some(&request_id),
             )
-            .await?;
+            .await
+        else {
+            if matches!(self.kv_connector, KvConnector::Mooncake) {
+                warn!(
+                    "Mooncake concurrent dispatch: no bootstrap info for prefill {}; \
+                     this request is dispatched sequentially",
+                    prefill_base_url
+                );
+            }
+            return None;
+        };
+        decode_request["kv_transfer_params"] = decode_params;
 
         Some((prefill_request, decode_request, request_id))
     }
@@ -2294,16 +2339,19 @@ impl VllmPDRouter {
             "Bearer {}",
             std::env::var("OPENAI_API_KEY").unwrap_or_default()
         );
+        let mooncake = matches!(self.kv_connector, KvConnector::Mooncake);
         let stage_builder = |url: &str, rank: Option<usize>| {
-            dp_utils::add_dp_rank_header(
-                self.pd_router
-                    .client
-                    .post(url)
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", auth.as_str())
-                    .header("X-Request-Id", request_id.as_str()),
-                rank,
-            )
+            let mut builder = self
+                .pd_router
+                .client
+                .post(url)
+                .header("Content-Type", "application/json")
+                .header("Authorization", auth.as_str())
+                .header("X-Request-Id", request_id.as_str());
+            if mooncake {
+                builder = builder.header(PD_DISPATCH_HEADER, "concurrent");
+            }
+            dp_utils::add_dp_rank_header(builder, rank)
         };
 
         self.start_profiling(&prefill_base_url).await;
@@ -2331,19 +2379,37 @@ impl VllmPDRouter {
             finished
         };
         attempt.begin_decode();
-        let (prefill_result, decode_result) = tokio::join!(
-            prefill_fut,
-            otel_http::send_client_request(
-                stage_builder(&decode_url, decode_dp_rank).json(&decode_request),
-                headers,
-                ClientRequestOptions {
-                    method: "POST",
-                    url: &decode_url,
-                    route: Some(path),
-                    request_phase: Some("decode"),
-                },
-            ),
+        let decode_fut = otel_http::send_client_request(
+            stage_builder(&decode_url, decode_dp_rank).json(&decode_request),
+            headers,
+            ClientRequestOptions {
+                method: "POST",
+                url: &decode_url,
+                route: Some(path),
+                request_phase: Some("decode"),
+            },
         );
+        // `None`: the D request was dropped (cancelled) because P failed.
+        let (prefill_result, decode_result) = if mooncake {
+            // A failed Mooncake P leg never produces the KV its D leg waits
+            // for: answer with P's result at once and drop the D request
+            // instead of waiting for it.
+            tokio::pin!(prefill_fut);
+            tokio::pin!(decode_fut);
+            tokio::select! {
+                prefill = &mut prefill_fut => {
+                    if matches!(&prefill, Ok((status, _, _)) if status.is_success()) {
+                        (prefill, Some(decode_fut.await))
+                    } else {
+                        (prefill, None)
+                    }
+                }
+                decode = &mut decode_fut => (prefill_fut.await, Some(decode)),
+            }
+        } else {
+            let (prefill, decode) = tokio::join!(prefill_fut, decode_fut);
+            (prefill, Some(decode))
+        };
 
         let prefill_response_json = match prefill_result {
             Ok((status, _, bytes)) if status.is_success() => {
@@ -2397,8 +2463,8 @@ impl VllmPDRouter {
         }
 
         let decode_response = match decode_result {
-            Ok(resp) => resp,
-            Err(e) => {
+            Some(Ok(resp)) => resp,
+            Some(Err(e)) => {
                 attempt.finish_decode();
                 self.stop_profiling(&decode_base_url).await;
                 RouterMetrics::record_pd_decode_error(&decode_base_url);
@@ -2411,6 +2477,14 @@ impl VllmPDRouter {
                         decode_url,
                         error_chain(&e)
                     ),
+                });
+            }
+            None => {
+                // Only a failed prefill drops the decode leg, and that returned above.
+                attempt.finish_decode();
+                self.stop_profiling(&decode_base_url).await;
+                return Err(PDRouterError::NetworkError {
+                    message: format!("Decode request to {decode_url} was dropped"),
                 });
             }
         };
@@ -2450,6 +2524,13 @@ impl VllmPDRouter {
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
+        let mooncake_concurrent = mooncake_concurrent_from_env(
+            std::env::var(MOONCAKE_CONCURRENT_ENV).ok().as_deref(),
+            kv_connector,
+        )?;
+        if mooncake_concurrent {
+            warn!("Mooncake P/D dispatch: concurrent ({MOONCAKE_CONCURRENT_ENV}=1)");
+        }
         // Carries the configured request/connect timeouts; a bare
         // reqwest::Client::new() would let a stalled encoder hold the
         // request and its concurrency permit indefinitely.
@@ -2501,6 +2582,7 @@ impl VllmPDRouter {
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
                 mooncake_prefill_info: Arc::new(Mutex::new(HashMap::new())),
+                mooncake_concurrent,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend: crate::backend::EngineFrontend::new(),
             })
@@ -2621,6 +2703,7 @@ impl VllmPDRouter {
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
                 mooncake_prefill_info,
+                mooncake_concurrent,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
             })
@@ -3158,6 +3241,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn mooncake_concurrent_env_is_strict() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some(" 0 ")] {
+            assert!(!mooncake_concurrent_from_env(off, KvConnector::Mooncake).unwrap());
+            assert!(!mooncake_concurrent_from_env(off, KvConnector::Nixl).unwrap());
+        }
+        for on in [Some("1"), Some("true")] {
+            assert!(mooncake_concurrent_from_env(on, KvConnector::Mooncake).unwrap());
+            assert!(mooncake_concurrent_from_env(on, KvConnector::Nixl).is_err());
+            assert!(mooncake_concurrent_from_env(on, KvConnector::MoriIO).is_err());
+        }
+        assert!(mooncake_concurrent_from_env(Some("yes"), KvConnector::Mooncake).is_err());
+    }
 
     #[tokio::test]
     async fn prefill_body_limit_rejects_oversized_responses() {
