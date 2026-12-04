@@ -13,27 +13,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const DP: usize = 4;
 
 #[derive(Debug, Clone)]
-struct Leg {
-    role: &'static str,
-    revision: Option<u64>,
-    remote_engine_id: Option<String>,
+pub(super) struct Leg {
+    pub(super) role: &'static str,
+    pub(super) revision: Option<u64>,
+    pub(super) remote_engine_id: Option<String>,
 }
 
 #[derive(Default)]
-struct FakeEngine {
-    name: String,
-    url: String,
-    boot_port: u16,
-    legs: parking_lot::Mutex<Vec<Leg>>,
+pub(super) struct FakeEngine {
+    pub(super) name: String,
+    pub(super) url: String,
+    pub(super) boot_port: u16,
+    pub(super) legs: parking_lot::Mutex<Vec<Leg>>,
     /// Answer this many D legs with 409.
-    reject_decode: AtomicUsize,
+    pub(super) reject_decode: AtomicUsize,
     /// Hold this many legs of `hold_role` until `release`.
-    hold: AtomicUsize,
-    hold_role: parking_lot::Mutex<&'static str>,
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    boot_ready: AtomicBool,
-    boot_queries: AtomicUsize,
+    pub(super) hold: AtomicUsize,
+    pub(super) hold_role: parking_lot::Mutex<&'static str>,
+    pub(super) entered: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+    pub(super) boot_ready: AtomicBool,
+    pub(super) boot_queries: AtomicUsize,
 }
 
 async fn engine_leg(
@@ -93,7 +93,7 @@ async fn boot_query(State(e): State<Arc<FakeEngine>>) -> Response {
     axum::Json(Value::Object(ranks)).into_response()
 }
 
-async fn fake_engine(name: &str, boot_ready: bool) -> Arc<FakeEngine> {
+pub(super) async fn fake_engine(name: &str, boot_ready: bool) -> Arc<FakeEngine> {
     let engine_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let boot_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let engine = Arc::new(FakeEngine {
@@ -118,7 +118,7 @@ async fn fake_engine(name: &str, boot_ready: bool) -> Arc<FakeEngine> {
 /// The router as `VLLM_ROUTER_PD_MEMBERSHIP=1` builds it (without touching the
 /// process environment): `standby` engines are in neither pool but their
 /// bootstrap is queried at startup. `membership: false` = today's router.
-async fn router(
+pub(super) async fn router(
     prefill: &[&Arc<FakeEngine>],
     decode: &[&Arc<FakeEngine>],
     standby: &[&Arc<FakeEngine>],
@@ -201,7 +201,11 @@ async fn post_membership(
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-async fn send(router: &VllmPDRouter, prompt: &str, session: Option<&str>) -> (StatusCode, String) {
+pub(super) async fn send(
+    router: &VllmPDRouter,
+    prompt: &str,
+    session: Option<&str>,
+) -> (StatusCode, String) {
     let mut headers = HeaderMap::new();
     if let Some(session) = session {
         headers.insert("x-session-id", session.parse().unwrap());

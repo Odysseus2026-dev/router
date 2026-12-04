@@ -150,11 +150,51 @@ pub struct VllmPDRouter {
     /// Runtime P/D membership (`VLLM_ROUTER_PD_MEMBERSHIP=1`); `None` keeps the
     /// startup pools and sends no membership header.
     membership: Option<PdMembership>,
+    /// Unpooled client for the one resend of a P leg whose pooled connection
+    /// failed, so the resend cannot pick another stale pooled connection.
+    fresh_client: reqwest::Client,
 }
 
 /// Transfer ID prefix used by MoRI-IO to correlate prefill and decode legs.
 /// Must match `MoRIIOConstants.TRANSFER_PREFIX` in the vLLM Python connector.
 const MORIIO_TRANSFER_PREFIX: &str = "tx";
+
+/// A request that failed on its connection before any response arrived: a
+/// pooled keep-alive connection the server had already closed ("connection
+/// closed before message completed"), a reset or abort, or a refused connect.
+/// Timeouts are excluded: the server may be working on the request.
+fn is_connection_failure(error: &reqwest::Error) -> bool {
+    use std::io::ErrorKind;
+    if error.is_timeout() || error.is_status() {
+        return false;
+    }
+    if error.is_connect() {
+        return true;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::NotConnected
+            ) {
+                return true;
+            }
+        }
+        if cause
+            .to_string()
+            .contains("connection closed before message completed")
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
 
 /// Discovery-backed P/D routing is ready only after both worker types register.
 /// Without this guard, `PdRouterBase::health` sees the unused static registry and
@@ -1469,6 +1509,31 @@ impl VllmPDRouter {
         }
     }
 
+    /// Send a P leg; if it fails on the connection before any response (a
+    /// pooled connection the engine already closed, a reset, a refused
+    /// connect), send it once more on a new, unpooled connection. A timeout
+    /// or any HTTP status is final: the engine may have the request.
+    async fn send_prefill_leg(
+        &self,
+        build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+        headers: Option<&HeaderMap>,
+        options: ClientRequestOptions<'_>,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        match otel_http::send_client_request(build(&self.pd_router.client), headers, options).await
+        {
+            Err(error) if is_connection_failure(&error) => {
+                warn!(
+                    "Prefill leg to {} failed on the connection ({}); resending once on a new connection",
+                    options.url,
+                    error_chain(&error)
+                );
+                RouterMetrics::record_pd_error("prefill_connection_retry");
+                otel_http::send_client_request(build(&self.fresh_client), headers, options).await
+            }
+            result => result,
+        }
+    }
+
     /// Consume every prefill response with the same bound and stage cleanup.
     async fn finish_prefill_response(
         &self,
@@ -1802,39 +1867,39 @@ impl VllmPDRouter {
         // Start profiling on prefill server
         self.start_profiling(&prefill_base_url).await;
 
-        let mut prefill_request_builder = self
-            .pd_router
-            .client
-            .post(&prefill_url)
-            .header("Content-Type", "application/json")
-            .header(
-                "Authorization",
-                format!(
-                    "Bearer {}",
-                    std::env::var("OPENAI_API_KEY").unwrap_or_default()
-                ),
+        let prefill_request_builder = |client: &reqwest::Client| {
+            let mut builder = client
+                .post(&prefill_url)
+                .header("Content-Type", "application/json")
+                .header(
+                    "Authorization",
+                    format!(
+                        "Bearer {}",
+                        std::env::var("OPENAI_API_KEY").unwrap_or_default()
+                    ),
+                )
+                .header("X-Request-Id", &request_id);
+
+            // Add X-data-parallel-rank header using shared utilities
+            builder = dp_utils::add_dp_rank_header(builder, prefill_dp_rank);
+            if let Some(revision) = membership_revision {
+                builder = builder.header(PD_MEMBERSHIP_REVISION_HEADER, revision.to_string());
+            }
+            builder.json(&prefill_request)
+        };
+
+        let prefill_response = self
+            .send_prefill_leg(
+                prefill_request_builder,
+                headers,
+                ClientRequestOptions {
+                    method: "POST",
+                    url: &prefill_url,
+                    route: Some(path),
+                    request_phase: Some("prefill"),
+                },
             )
-            .header("X-Request-Id", &request_id);
-
-        // Add X-data-parallel-rank header using shared utilities
-        prefill_request_builder =
-            dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
-        if let Some(revision) = membership_revision {
-            prefill_request_builder =
-                prefill_request_builder.header(PD_MEMBERSHIP_REVISION_HEADER, revision.to_string());
-        }
-
-        let prefill_response = otel_http::send_client_request(
-            prefill_request_builder.json(&prefill_request),
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url: &prefill_url,
-                route: Some(path),
-                request_phase: Some("prefill"),
-            },
-        )
-        .await;
+            .await;
         let finished_prefill = self
             .finish_prefill_response(prefill_response, &prefill_base_url, &attempt)
             .await
@@ -2363,10 +2428,8 @@ impl VllmPDRouter {
             std::env::var("OPENAI_API_KEY").unwrap_or_default()
         );
         let mooncake = matches!(self.kv_connector, KvConnector::Mooncake);
-        let stage_builder = |url: &str, rank: Option<usize>| {
-            let mut builder = self
-                .pd_router
-                .client
+        let stage_builder = |client: &reqwest::Client, url: &str, rank: Option<usize>| {
+            let mut builder = client
                 .post(url)
                 .header("Content-Type", "application/json")
                 .header("Authorization", auth.as_str())
@@ -2387,17 +2450,21 @@ impl VllmPDRouter {
             // Hold the P admission slot until the prefill body is consumed, then
             // release it even if D is still running.
             let prefill_permit = prefill_permit;
-            let response = otel_http::send_client_request(
-                stage_builder(&prefill_url, prefill_dp_rank).json(&prefill_request),
-                headers,
-                ClientRequestOptions {
-                    method: "POST",
-                    url: &prefill_url,
-                    route: Some(path),
-                    request_phase: Some("prefill"),
-                },
-            )
-            .await;
+            // D keeps waiting for this transfer_id while P is resent.
+            let response = self
+                .send_prefill_leg(
+                    |client| {
+                        stage_builder(client, &prefill_url, prefill_dp_rank).json(&prefill_request)
+                    },
+                    headers,
+                    ClientRequestOptions {
+                        method: "POST",
+                        url: &prefill_url,
+                        route: Some(path),
+                        request_phase: Some("prefill"),
+                    },
+                )
+                .await;
             let finished = self
                 .finish_prefill_response(response, &prefill_base_url, &attempt)
                 .await;
@@ -2406,7 +2473,8 @@ impl VllmPDRouter {
         };
         attempt.begin_decode();
         let decode_fut = otel_http::send_client_request(
-            stage_builder(&decode_url, decode_dp_rank).json(&decode_request),
+            stage_builder(&self.pd_router.client, &decode_url, decode_dp_rank)
+                .json(&decode_request),
             headers,
             ClientRequestOptions {
                 method: "POST",
@@ -2640,6 +2708,7 @@ impl VllmPDRouter {
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend: crate::backend::EngineFrontend::new(),
                 membership: None,
+                fresh_client: fresh_connection_client(ctx),
             })
         } else {
             // Direct URL mode (same as PdRouterBase)
@@ -2787,6 +2856,7 @@ impl VllmPDRouter {
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
                 membership,
+                fresh_client: fresh_connection_client(ctx),
             })
         }
     }
@@ -3665,6 +3735,19 @@ impl VllmPDRouter {
     }
 }
 
+/// A client that keeps no idle connection: every request opens a new one.
+fn fresh_connection_client(ctx: &crate::server::AppContext) -> reqwest::Client {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .timeout(std::time::Duration::from_secs(
+            ctx.router_config.request_timeout_secs,
+        ))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .tcp_nodelay(true)
+        .build()
+        .unwrap_or_else(|_| ctx.client.clone())
+}
+
 /// Mooncake bootstrap address of an engine (`scheme://host:port`), as startup
 /// derives it for `--prefill`: the engine's host, the bootstrap port.
 fn mooncake_bootstrap_addr(url: &str, port: u16) -> String {
@@ -3701,6 +3784,10 @@ impl WorkerManagement for VllmPDRouter {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[path = "pd_membership_tests.rs"]
 mod membership_tests;
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "pd_pleg_retry_tests.rs"]
+mod pleg_retry_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {
