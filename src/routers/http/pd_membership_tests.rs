@@ -17,6 +17,8 @@ pub(super) struct Leg {
     pub(super) role: &'static str,
     pub(super) revision: Option<u64>,
     pub(super) remote_engine_id: Option<String>,
+    /// [jwmc2.2] The leg's X-Request-Id.
+    pub(super) request_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -54,6 +56,9 @@ async fn engine_leg(
         role,
         revision,
         remote_engine_id: kv["remote_engine_id"].as_str().map(str::to_string),
+        request_id: headers
+            .get("x-request-id")
+            .map(|v| v.to_str().unwrap().to_string()),
     });
     let held = *e.hold_role.lock() == role
         && e.hold
@@ -126,6 +131,34 @@ pub(super) async fn router(
     membership: bool,
     concurrent: bool,
 ) -> Arc<VllmPDRouter> {
+    build_router(
+        prefill,
+        decode,
+        standby,
+        prefill_policy,
+        Arc::new(ConsistentHashPolicy::new()),
+        membership,
+        concurrent,
+        true,
+    )
+    .await
+    .unwrap()
+}
+
+/// [jwmc2.2] `router` with the decode policy and the D-after-P switch
+/// (`VLLM_ROUTER_MOONCAKE_DECODE_AFTER_PREFILL`) explicit; a membership
+/// startup refusal comes back as the error.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn build_router(
+    prefill: &[&Arc<FakeEngine>],
+    decode: &[&Arc<FakeEngine>],
+    standby: &[&Arc<FakeEngine>],
+    prefill_policy: Arc<dyn crate::policies::LoadBalancingPolicy>,
+    decode_policy: Arc<dyn crate::policies::LoadBalancingPolicy>,
+    membership: bool,
+    concurrent: bool,
+    decode_after_prefill: bool,
+) -> Result<Arc<VllmPDRouter>, String> {
     let prefill_urls: Vec<(String, Option<u16>)> = prefill
         .iter()
         .map(|e| (e.url.clone(), Some(e.boot_port)))
@@ -149,12 +182,12 @@ pub(super) async fn router(
         crate::server::AppContext::new(config, reqwest::Client::new(), 256, None, vec![]).unwrap(),
     );
     ctx.policy_registry.set_prefill_policy(prefill_policy);
-    ctx.policy_registry
-        .set_decode_policy(Arc::new(ConsistentHashPolicy::new()));
+    ctx.policy_registry.set_decode_policy(decode_policy);
     let mut router = VllmPDRouter::new(prefill_urls.clone(), decode_urls, None, &ctx)
         .await
         .unwrap();
     router.mooncake_concurrent = concurrent;
+    router.mooncake_decode_after_prefill = decode_after_prefill;
     if membership {
         let config = MembershipConfig {
             initial_revision: 0,
@@ -172,11 +205,10 @@ pub(super) async fn router(
             &ctx,
             &router.mooncake_prefill_info,
         )
-        .await
-        .unwrap();
+        .await?;
         router.membership = Some(membership);
     }
-    Arc::new(router)
+    Ok(Arc::new(router))
 }
 
 fn urls(engines: &[&Arc<FakeEngine>]) -> Vec<Value> {
@@ -624,4 +656,205 @@ async fn in_flight_request_keeps_its_pair_across_a_replace() {
     let last = a.legs.lock().last().cloned().unwrap();
     assert_eq!((last.role, last.revision), ("D", Some(1)));
     assert!(last.remote_engine_id.unwrap().starts_with("eid-C-"));
+}
+
+// ---- [jwmc2.2] Mooncake sequential dispatch: D chosen after P returned ----
+
+/// Hold A's P leg, replace the pools while it runs, release, and return the
+/// request's answer.
+async fn replace_while_prefill_runs(
+    router: &Arc<VllmPDRouter>,
+    a: &Arc<FakeEngine>,
+    prefill: Vec<Value>,
+    decode: Vec<Value>,
+    before_release: impl FnOnce(),
+) -> (StatusCode, String) {
+    *a.hold_role.lock() = "P";
+    a.hold.store(1, Ordering::SeqCst);
+    let entered = a.entered.notified();
+    let request = tokio::spawn({
+        let router = router.clone();
+        async move { send(&router, "inflight", None).await }
+    });
+    entered.await;
+    let (status, _) = post_membership(router, 0, prefill, decode).await;
+    assert_eq!(status, StatusCode::OK);
+    before_release();
+    a.release.notify_one();
+    request.await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_decode_uses_the_membership_current_when_prefill_returns() {
+    let (a, b, c) = (
+        fake_engine("A", true).await,
+        fake_engine("B", true).await,
+        fake_engine("C", true).await,
+    );
+    let ch = Arc::new(ConsistentHashPolicy::new());
+    let router = router(&[&a], &[&b], &[&c], ch, true, false).await;
+    // While A prefills, B leaves D and C (standby) becomes the only D.
+    let (status, body) =
+        replace_while_prefill_runs(&router, &a, urls(&[&a]), urls(&[&c]), || {}).await;
+    assert_eq!(
+        (status, body.contains("\"C\"")),
+        (StatusCode::OK, true),
+        "{body}"
+    );
+    assert!(b.legs.lock().is_empty(), "the provisional D got a leg");
+    let p_leg = a.legs.lock()[0].clone();
+    let d_leg = c.legs.lock()[0].clone();
+    assert_eq!((p_leg.role, p_leg.revision), ("P", Some(0)));
+    // D carries the revision of the pool it was chosen from, and pulls from A.
+    assert_eq!((d_leg.role, d_leg.revision), ("D", Some(1)));
+    assert!(d_leg.remote_engine_id.unwrap().starts_with("eid-A-"));
+    // P's request id names no decode; D's names C; same uuid.
+    let p_id = p_leg.request_id.unwrap();
+    let d_id = d_leg.request_id.unwrap();
+    assert!(p_id.contains("___decode_addr_deferred_"), "{p_id}");
+    let c_addr = c.url.trim_start_matches("http://");
+    assert!(
+        d_id.contains(&format!("___decode_addr_{c_addr}_")),
+        "{d_id}"
+    );
+    assert_eq!(p_id.rsplit('_').next(), d_id.rsplit('_').next());
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decode_after_prefill_off_keeps_the_admission_pair() {
+    let (a, b, c) = (
+        fake_engine("A", true).await,
+        fake_engine("B", true).await,
+        fake_engine("C", true).await,
+    );
+    let ch = Arc::new(ConsistentHashPolicy::new());
+    let router = build_router(
+        &[&a],
+        &[&b],
+        &[&c],
+        ch,
+        Arc::new(ConsistentHashPolicy::new()),
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let (status, body) =
+        replace_while_prefill_runs(&router, &a, urls(&[&a]), urls(&[&c]), || {}).await;
+    assert_eq!(
+        (status, body.contains("\"B\"")),
+        (StatusCode::OK, true),
+        "{body}"
+    );
+    assert!(c.legs.lock().is_empty());
+    let d_leg = b.legs.lock()[0].clone();
+    assert_eq!(d_leg.revision, Some(0));
+    let b_addr = b.url.trim_start_matches("http://");
+    assert!(d_leg
+        .request_id
+        .unwrap()
+        .contains(&format!("___decode_addr_{b_addr}_")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_decode_never_pulls_from_its_own_prefill_engine_and_503s_without_a_decode() {
+    let (a, b, c) = (
+        fake_engine("A", true).await,
+        fake_engine("B", true).await,
+        fake_engine("C", true).await,
+    );
+    let ch = Arc::new(ConsistentHashPolicy::new());
+    let router = router(&[&a], &[&b], &[&c], ch, true, false).await;
+    // A moves to D (the only D), C becomes P, and the provisional B is down.
+    let old_decode = router.pd_router.worker_registry.get_decode_workers();
+    let (status, body) = replace_while_prefill_runs(&router, &a, urls(&[&c]), urls(&[&a]), || {
+        for worker in &old_decode {
+            worker.set_healthy(false);
+        }
+    })
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        body.contains("No eligible decode worker after prefill"),
+        "{body}"
+    );
+    // A only ever saw its own P leg; B got nothing.
+    assert_eq!(a.legs.lock().len(), 1);
+    assert!(b.legs.lock().is_empty());
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_decode_spreads_by_committed_legs_with_kv_aware_under_membership() {
+    let (a, b, c) = (
+        fake_engine("A", true).await,
+        fake_engine("B", true).await,
+        fake_engine("C", true).await,
+    );
+    let ch = Arc::new(ConsistentHashPolicy::new());
+    let router = build_router(
+        &[&a],
+        &[&b, &c],
+        &[],
+        ch,
+        Arc::new(crate::policies::KvAwarePolicy::default()),
+        true,
+        false,
+        true,
+    )
+    .await
+    .expect("kv_aware D without session affinity is accepted with runtime membership");
+    for turn in 0..16 {
+        let (status, body) = send(&router, &format!("turn {turn}"), Some("one-session")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // 2 engines x DP 4 = 8 D ranks, one session: least occupancy with
+    // rotating ties spreads the legs over both engines.
+    assert_eq!(b.legs.lock().len() + c.legs.lock().len(), 16);
+    assert!(!b.legs.lock().is_empty() && !c.legs.lock().is_empty());
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn membership_refuses_kv_aware_prefill_and_decode_session_affinity() {
+    let (a, b) = (fake_engine("A", true).await, fake_engine("B", true).await);
+    let affinity = crate::policies::KvAwarePolicy::default().with_shared_affinity(Arc::new(
+        crate::policies::KvAffinityTable::with_ttl(Some(std::time::Duration::from_secs(60))),
+    ));
+    let error = build_router(
+        &[&a],
+        &[&b],
+        &[],
+        Arc::new(ConsistentHashPolicy::new()),
+        Arc::new(affinity),
+        true,
+        false,
+        true,
+    )
+    .await
+    .err()
+    .expect("decode session affinity keeps per-worker bindings");
+    assert!(
+        error.contains("kv_aware P/D policy not supported"),
+        "{error}"
+    );
+    let error = build_router(
+        &[&a],
+        &[&b],
+        &[],
+        Arc::new(crate::policies::KvAwarePolicy::default()),
+        Arc::new(ConsistentHashPolicy::new()),
+        true,
+        false,
+        true,
+    )
+    .await
+    .err()
+    .expect("kv_aware on P keeps a KV index of the startup pools");
+    assert!(
+        error.contains("kv_aware P/D policy not supported"),
+        "{error}"
+    );
 }

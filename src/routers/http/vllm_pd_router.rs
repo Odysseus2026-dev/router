@@ -79,6 +79,29 @@ pub const MOONCAKE_CONCURRENT_ENV: &str = "VLLM_ROUTER_MOONCAKE_CONCURRENT";
 /// Header sent on both legs of a concurrent Mooncake dispatch, so the workers
 /// can check the dispatch mode they were configured for.
 pub const PD_DISPATCH_HEADER: &str = "x-vllm-router-pd-dispatch";
+/// [jwmc2.2] Environment switch (default ON): with Mooncake and sequential
+/// dispatch (`VLLM_ROUTER_MOONCAKE_CONCURRENT` off), choose the Decode only
+/// after the Prefill leg returned, against the live membership and the live
+/// Decode occupancy. Mooncake is pull-mode: P's `kv_transfer_params` carry
+/// only `do_remote_decode` + `transfer_id`, and D's are built from P's
+/// bootstrap info, so P never needs to know its D. `0`/`false` restores the
+/// jwmc2.1 admission-time pair.
+pub const MOONCAKE_DECODE_AFTER_PREFILL_ENV: &str = "VLLM_ROUTER_MOONCAKE_DECODE_AFTER_PREFILL";
+/// [jwmc2.2] Decode address in the P leg's X-Request-Id while D is not chosen.
+const DEFERRED_DECODE_ADDR: &str = "deferred";
+
+/// Parse `VLLM_ROUTER_MOONCAKE_DECODE_AFTER_PREFILL`: unset/""/1/true = on,
+/// 0/false = off; anything else is a startup error. It only takes effect with
+/// Mooncake and sequential dispatch.
+fn mooncake_decode_after_prefill_from_env(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("") | Some("1") | Some("true") => Ok(true),
+        Some("0") | Some("false") => Ok(false),
+        Some(other) => Err(format!(
+            "{MOONCAKE_DECODE_AFTER_PREFILL_ENV}={other:?}: expected one of 0, 1, false, true"
+        )),
+    }
+}
 
 /// Parse `VLLM_ROUTER_MOONCAKE_CONCURRENT`: unset/""/0/false = off, 1/true = on;
 /// anything else, or "on" with another connector, is a startup error.
@@ -143,6 +166,9 @@ pub struct VllmPDRouter {
     mooncake_prefill_info: Arc<Mutex<HashMap<String, MooncakePrefillInfo>>>,
     /// Mooncake: dispatch P and D concurrently (`VLLM_ROUTER_MOONCAKE_CONCURRENT`).
     mooncake_concurrent: bool,
+    /// [jwmc2.2] Mooncake sequential: choose D after P returned
+    /// (`VLLM_ROUTER_MOONCAKE_DECODE_AFTER_PREFILL`, default on).
+    mooncake_decode_after_prefill: bool,
     /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
@@ -831,6 +857,10 @@ impl VllmPDRouter {
     /// Generate vLLM-specific request ID with prefill/decode addressing
     fn generate_vllm_request_id(prefill_addr: &str, decode_addr: &str) -> String {
         let uuid = Uuid::new_v4().to_string().replace('-', "");
+        Self::vllm_request_id(prefill_addr, decode_addr, &uuid)
+    }
+
+    fn vllm_request_id(prefill_addr: &str, decode_addr: &str, uuid: &str) -> String {
         format!(
             "___prefill_addr_{}___decode_addr_{}_{}",
             prefill_addr, decode_addr, uuid
@@ -1061,6 +1091,182 @@ impl VllmPDRouter {
         forward_policy_headers: bool,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> Option<(super::pd_types::PdSelection, PdAttempt)> {
+        self.with_policy_context(
+            prefill_workers,
+            decode_workers,
+            request,
+            path,
+            headers,
+            forward_policy_headers,
+            router_prompts,
+            |context| {
+                self.pd_router
+                    .select_and_admit(prefill_workers, decode_workers, context)
+            },
+        )
+        .await
+    }
+
+    /// [jwmc2.2 D-after-P] Mooncake sequential dispatch defers the Decode
+    /// choice until the Prefill leg returned. Program turns (D bound by
+    /// affinity), gRPC pools and concurrent dispatch keep the admission pair.
+    fn defers_decode(&self) -> bool {
+        self.mooncake_decode_after_prefill
+            && matches!(self.kv_connector, KvConnector::Mooncake)
+            && !self.mooncake_concurrent
+    }
+
+    /// [jwmc2.2 D-after-P] `admit_pair` that charges only Prefill. The Decode
+    /// in the returned selection is provisional (an eligible D existed).
+    async fn admit_pair_deferred(
+        &self,
+        prefill_workers: &[Arc<dyn Worker>],
+        decode_workers: &[Arc<dyn Worker>],
+        request: &Value,
+        path: &str,
+        headers: Option<&HeaderMap>,
+    ) -> Option<(super::pd_types::PdSelection, PdAttempt)> {
+        self.with_policy_context(
+            prefill_workers,
+            decode_workers,
+            request,
+            path,
+            headers,
+            true,
+            None,
+            |context| {
+                self.pd_router
+                    .select_and_admit_deferred(prefill_workers, decode_workers, context)
+            },
+        )
+        .await
+    }
+
+    /// [jwmc2.2 D-after-P] The live Decode candidates and the membership
+    /// revision they belong to: the discovery snapshot, or the registry's
+    /// current Decode pool (runtime membership included), available only.
+    fn live_decode_candidates(&self) -> (Vec<Arc<dyn Worker>>, Option<u64>) {
+        if self.use_discovery {
+            let decode = self.discovery_candidates(
+                self.service_registry
+                    .get_instance_snapshots(ServiceType::Decode),
+                ServiceType::Decode,
+            );
+            return (decode, None);
+        }
+        let (_, all_decode, revision) = self.snapshot_pools();
+        let decode = all_decode
+            .into_iter()
+            .filter(|worker| worker.is_available())
+            .collect();
+        (decode, revision)
+    }
+
+    /// [jwmc2.2 D-after-P] Choose and charge the Decode of a deferred attempt
+    /// now that Prefill returned: live membership, live Decode occupancy
+    /// (the ledger holds only legs already committed to a D), the same decode
+    /// policy as admission. Returns the worker and the membership revision
+    /// the D leg must carry; `None` when no Decode can take the leg.
+    ///
+    /// The request's own P engine is never a D candidate (an engine that
+    /// switched P -> D while this P ran would otherwise pull from itself;
+    /// the admission pair never did that). When the live pool has no other
+    /// eligible D, the leg falls back to the provisional admission pick with
+    /// the admission revision -- exactly the jwmc2.1 pair: an engine that no
+    /// longer serves D answers 409 and `route_transparent` redoes the request
+    /// once on the current pools. Never waits: verl releases a ready
+    /// transfer no D claimed within its grace (30 s; 2 s in a sync drain).
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_decode_after_prefill(
+        &self,
+        attempt: &PdAttempt,
+        prefill: &Arc<dyn Worker>,
+        provisional: &Arc<dyn Worker>,
+        admission_revision: Option<u64>,
+        request: &Value,
+        path: &str,
+        headers: Option<&HeaderMap>,
+    ) -> Option<(Arc<dyn Worker>, Option<u64>)> {
+        let (live, revision) = self.live_decode_candidates();
+        let not_prefill = |worker: &Arc<dyn Worker>| worker.base_url() != prefill.base_url();
+        let live: Vec<Arc<dyn Worker>> = live.into_iter().filter(not_prefill).collect();
+        let fallback: Vec<Arc<dyn Worker>> = [provisional.clone()]
+            .into_iter()
+            .filter(|worker| worker.is_available() && not_prefill(worker))
+            .collect();
+        for (candidates, revision, outcome) in [
+            (live, revision, None),
+            (fallback, admission_revision, Some("fallback_provisional")),
+        ] {
+            if candidates.is_empty() {
+                continue;
+            }
+            let decision = self
+                .with_policy_context(
+                    &[],
+                    &candidates,
+                    request,
+                    path,
+                    headers,
+                    true,
+                    None,
+                    |context| {
+                        self.pd_router
+                            .select_and_commit_decode(attempt, &candidates, context)
+                    },
+                )
+                .await;
+            let Some(worker) =
+                decision.and_then(|decision| candidates.get(decision.worker_index).cloned())
+            else {
+                continue;
+            };
+            let outcome = outcome.unwrap_or(
+                if PdEndpoint::for_worker(worker.as_ref())
+                    == PdEndpoint::for_worker(provisional.as_ref())
+                {
+                    "same"
+                } else {
+                    "changed"
+                },
+            );
+            RouterMetrics::record_pd_decode_commit(outcome);
+            if outcome == "fallback_provisional" {
+                warn!(
+                    "No eligible live decode after prefill {}; falling back to the admission pick {} (revision {:?})",
+                    prefill.url(),
+                    worker.url(),
+                    revision
+                );
+            }
+            debug!(
+                version = 1,
+                decode = %worker.url(),
+                provisional = %provisional.url(),
+                outcome,
+                ?revision,
+                "P/D decode committed after prefill"
+            );
+            return Some((worker, revision));
+        }
+        RouterMetrics::record_pd_decode_commit("empty");
+        None
+    }
+
+    /// Build the policy inputs of one admission (token inputs, cache-aware
+    /// preparation, policy headers, session key) and run `admit` on them.
+    #[allow(clippy::too_many_arguments)]
+    async fn with_policy_context<R>(
+        &self,
+        prefill_workers: &[Arc<dyn Worker>],
+        decode_workers: &[Arc<dyn Worker>],
+        request: &Value,
+        path: &str,
+        headers: Option<&HeaderMap>,
+        forward_policy_headers: bool,
+        router_prompts: Option<&Arc<[Vec<u32>]>>,
+        admit: impl FnOnce(&PdRequestContext<'_>) -> R,
+    ) -> R {
         let prefill_policy = self.policy_registry.get_prefill_policy();
         let decode_policy = self.policy_registry.get_decode_policy();
         let text = [prefill_policy.as_ref(), decode_policy.as_ref()]
@@ -1137,8 +1343,7 @@ impl VllmPDRouter {
         // Existing deployments configure a common connector. Discovery parses
         // registrations with that connector; no new pair compatibility is
         // inferred from KV overlap or DP rank equality.
-        self.pd_router
-            .select_and_admit(prefill_workers, decode_workers, &context)
+        admit(&context)
     }
 
     /// Cheap opt-in gate: only Program-capable requests are serialized twice.
@@ -1304,6 +1509,7 @@ impl VllmPDRouter {
                 attempt.clone(),
                 Some(permit),
                 None,
+                false,
             )
             .await;
         Some(match result {
@@ -1450,6 +1656,7 @@ impl VllmPDRouter {
         request: &Value,
         path: &str,
         headers: Option<&HeaderMap>,
+        defer_decode: bool,
     ) -> Option<(Arc<dyn Worker>, Arc<dyn Worker>, PdAttempt)> {
         let prefill_workers = self.discovery_candidates(
             self.service_registry
@@ -1461,8 +1668,11 @@ impl VllmPDRouter {
                 .get_instance_snapshots(ServiceType::Decode),
             ServiceType::Decode,
         );
-        let (selection, attempt) = self
-            .admit_pair(
+        let (selection, attempt) = if defer_decode {
+            self.admit_pair_deferred(&prefill_workers, &decode_workers, request, path, headers)
+                .await?
+        } else {
+            self.admit_pair(
                 &prefill_workers,
                 &decode_workers,
                 request,
@@ -1470,7 +1680,8 @@ impl VllmPDRouter {
                 headers,
                 true,
             )
-            .await?;
+            .await?
+        };
         Some((
             prefill_workers[selection.prefill.worker_index].clone(),
             decode_workers[selection.decode.worker_index].clone(),
@@ -1485,8 +1696,10 @@ impl VllmPDRouter {
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Response {
-        let Some((prefill_worker, decode_worker, attempt)) =
-            self.admit_discovered_pair(&request, path, headers).await
+        let defer_decode = self.defers_decode();
+        let Some((prefill_worker, decode_worker, attempt)) = self
+            .admit_discovered_pair(&request, path, headers, defer_decode)
+            .await
         else {
             RouterMetrics::record_pd_error("server_selection");
             return (StatusCode::SERVICE_UNAVAILABLE, "No eligible P/D pair").into_response();
@@ -1501,6 +1714,7 @@ impl VllmPDRouter {
                 attempt.clone(),
                 None,
                 None,
+                defer_decode,
             )
             .await
         {
@@ -1731,8 +1945,13 @@ impl VllmPDRouter {
         attempt: PdAttempt,
         prefill_permit: Option<OwnedSemaphorePermit>,
         membership_revision: Option<u64>,
+        // [jwmc2.2] `decode_worker` is only the provisional admission pick:
+        // the D leg goes to the Decode chosen after P returned.
+        decode_deferred: bool,
     ) -> Result<Response, PDRouterError> {
         debug!("ENTERED process_vllm_two_stage_request method");
+        let mut decode_worker = decode_worker;
+        let mut membership_revision_decode = membership_revision;
         let start_time = Instant::now();
         if crate::backend::is_grpc_url(prefill_worker.url()) {
             return Ok((
@@ -1775,10 +1994,18 @@ impl VllmPDRouter {
             (original_request, None)
         };
 
-        if let Some((prefill_request, decode_request, request_id)) = self
-            .try_build_concurrent_requests(&original_request, &prefill_worker, &decode_worker, path)
+        let concurrent = if decode_deferred {
+            None
+        } else {
+            self.try_build_concurrent_requests(
+                &original_request,
+                &prefill_worker,
+                &decode_worker,
+                path,
+            )
             .await
-        {
+        };
+        if let Some((prefill_request, decode_request, request_id)) = concurrent {
             return self
                 .process_concurrent_two_stage(
                     ConcurrentDispatch {
@@ -1807,8 +2034,16 @@ impl VllmPDRouter {
         );
 
         let prefill_zmq_addr = self.get_zmq_address(prefill_worker.as_ref(), ServiceType::Prefill);
-        let decode_zmq_addr = self.get_zmq_address(decode_worker.as_ref(), ServiceType::Decode);
-        let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
+        let request_uuid = Uuid::new_v4().to_string().replace('-', "");
+        // [jwmc2.2] D not chosen yet: the P leg names no Decode. Nothing
+        // parses this address for Mooncake (pairs by transfer_id; verl keys
+        // its legs by the body request_id); the D leg gets the chosen one.
+        let mut request_id = if decode_deferred {
+            Self::vllm_request_id(&prefill_zmq_addr, DEFERRED_DECODE_ADDR, &request_uuid)
+        } else {
+            let decode_zmq_addr = self.get_zmq_address(decode_worker.as_ref(), ServiceType::Decode);
+            Self::vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr, &request_uuid)
+        };
 
         debug!("Generated vLLM request ID: {}", request_id);
         debug!("🔍 vLLM Proxy Comparison:");
@@ -1825,16 +2060,21 @@ impl VllmPDRouter {
         // Generate a connector-specific transfer_id (None for NIXL)
         let transfer_id = self.generate_transfer_id();
 
-        // Add kv_transfer_params for KV connector support at top level
+        // Add kv_transfer_params for KV connector support at top level.
+        // [jwmc2.2] A deferred (Mooncake) P leg gets no Decode facts: the
+        // Mooncake parameters never read them.
         let decode_base_url = decode_worker.base_url().to_string();
-        prefill_request["kv_transfer_params"] = self
-            .build_prefill_kv_transfer_params(
+        prefill_request["kv_transfer_params"] = if decode_deferred {
+            self.build_prefill_kv_transfer_params(transfer_id.as_deref(), None, None, None)
+        } else {
+            self.build_prefill_kv_transfer_params(
                 transfer_id.as_deref(),
                 Some(&decode_base_url),
                 decode_worker.dp_size(),
                 decode_worker.dp_rank(),
             )
-            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+        }
+        .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
         debug!(
             "Added kv_transfer_params to prefill request for {:?} connector",
@@ -1976,6 +2216,50 @@ impl VllmPDRouter {
 
         // P work is complete. D remains pending until its HTTP dispatch.
 
+        // [jwmc2.2 D-after-P] The P response is the first point where the
+        // Decode can be chosen against live state: the live membership (the
+        // D leg carries that pool's revision, so an engine that became D
+        // while P ran is not refused as stale) and the live Decode occupancy.
+        // No eligible Decode: 503 at once, nothing was sent to any D; P's
+        // ready transfer is released by verl's unclaimed-transfer sweep.
+        if decode_deferred {
+            match self
+                .commit_decode_after_prefill(
+                    &attempt,
+                    &prefill_worker,
+                    &decode_worker,
+                    membership_revision,
+                    &original_request,
+                    path,
+                    headers,
+                )
+                .await
+            {
+                Some((worker, revision)) => {
+                    let decode_zmq_addr =
+                        self.get_zmq_address(worker.as_ref(), ServiceType::Decode);
+                    request_id =
+                        Self::vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr, &request_uuid);
+                    decode_worker = worker;
+                    membership_revision_decode = revision;
+                }
+                None => {
+                    RouterMetrics::record_pd_error("decode_selection_after_prefill");
+                    RouterMetrics::record_pd_request(path);
+                    RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+                    warn!(
+                        "No eligible decode worker after prefill {} returned (request {})",
+                        prefill_base_url, request_id
+                    );
+                    return Ok((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "No eligible decode worker after prefill",
+                    )
+                        .into_response());
+                }
+            }
+        }
+
         debug!("✅ vLLM Stage 1 completed, starting Stage 2 - Decode");
 
         // Stage 2: Prepare decode request with kv_transfer_params
@@ -2048,7 +2332,7 @@ impl VllmPDRouter {
         // Add X-data-parallel-rank header using shared utilities
         decode_request_builder =
             dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
-        if let Some(revision) = membership_revision {
+        if let Some(revision) = membership_revision_decode {
             decode_request_builder =
                 decode_request_builder.header(PD_MEMBERSHIP_REVISION_HEADER, revision.to_string());
         }
@@ -2648,6 +2932,22 @@ impl VllmPDRouter {
         if mooncake_concurrent {
             warn!("Mooncake P/D dispatch: concurrent ({MOONCAKE_CONCURRENT_ENV}=1)");
         }
+        let mooncake_decode_after_prefill = mooncake_decode_after_prefill_from_env(
+            std::env::var(MOONCAKE_DECODE_AFTER_PREFILL_ENV)
+                .ok()
+                .as_deref(),
+        )?;
+        if matches!(kv_connector, KvConnector::Mooncake) && !mooncake_concurrent {
+            warn!(
+                "Mooncake P/D dispatch: sequential, decode chosen {} ({MOONCAKE_DECODE_AFTER_PREFILL_ENV}={})",
+                if mooncake_decode_after_prefill {
+                    "after prefill returns"
+                } else {
+                    "at admission"
+                },
+                u8::from(mooncake_decode_after_prefill)
+            );
+        }
         // Carries the configured request/connect timeouts; a bare
         // reqwest::Client::new() would let a stalled encoder hold the
         // request and its concurrency permit indefinitely.
@@ -2705,6 +3005,7 @@ impl VllmPDRouter {
                 kv_connector,
                 mooncake_prefill_info: Arc::new(Mutex::new(HashMap::new())),
                 mooncake_concurrent,
+                mooncake_decode_after_prefill,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend: crate::backend::EngineFrontend::new(),
                 membership: None,
@@ -2853,6 +3154,7 @@ impl VllmPDRouter {
                 kv_connector,
                 mooncake_prefill_info,
                 mooncake_concurrent,
+                mooncake_decode_after_prefill,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
                 membership,
@@ -3301,8 +3603,18 @@ impl VllmPDRouter {
                     .into_response();
             }
 
-            let (selection, attempt) = match self
-                .admit_pair(
+            let defer_decode = self.defers_decode();
+            let admitted = if defer_decode {
+                self.admit_pair_deferred(
+                    &prefill_workers,
+                    &decode_workers,
+                    &request_json,
+                    path,
+                    headers,
+                )
+                .await
+            } else {
+                self.admit_pair(
                     &prefill_workers,
                     &decode_workers,
                     &request_json,
@@ -3311,7 +3623,8 @@ impl VllmPDRouter {
                     true,
                 )
                 .await
-            {
+            };
+            let (selection, attempt) = match admitted {
                 Some(admitted) => admitted,
                 None => {
                     RouterMetrics::record_pd_error("server_selection");
@@ -3342,6 +3655,7 @@ impl VllmPDRouter {
                     attempt.clone(),
                     None,
                     membership_revision,
+                    defer_decode,
                 )
                 .await
             {
@@ -3423,11 +3737,20 @@ impl VllmPDRouter {
             pd_router.policy_registry.get_prefill_policy(),
             pd_router.policy_registry.get_decode_policy(),
         ];
-        for policy in &policies {
-            if !matches!(
-                policy.name(),
-                "consistent_hash" | "sticky_least_loaded" | "round_robin" | "random"
-            ) {
+        for (index, policy) in policies.iter().enumerate() {
+            // [jwmc2.2] kv_aware on D without session affinity keeps no
+            // per-worker state: every leg takes the least-occupied D of the
+            // live pool from the PD ledger (endpoint-keyed), so a membership
+            // change needs no reconciliation. P kv_aware (KV index) and D
+            // session bindings stay refused.
+            let decode_kv_aware_stateless = index == 1
+                && kv_aware_ops(policy.as_ref()).is_some_and(|kv| !kv.session_affinity_enabled());
+            if !decode_kv_aware_stateless
+                && !matches!(
+                    policy.name(),
+                    "consistent_hash" | "sticky_least_loaded" | "round_robin" | "random"
+                )
+            {
                 return Err(refuse(format!(
                     "{} P/D policy not supported",
                     policy.name()
@@ -3854,6 +4177,17 @@ mod tests {
             assert!(mooncake_concurrent_from_env(on, KvConnector::MoriIO).is_err());
         }
         assert!(mooncake_concurrent_from_env(Some("yes"), KvConnector::Mooncake).is_err());
+    }
+
+    #[test]
+    fn mooncake_decode_after_prefill_env_defaults_on_and_is_strict() {
+        for on in [None, Some(""), Some("1"), Some("true"), Some(" 1 ")] {
+            assert!(mooncake_decode_after_prefill_from_env(on).unwrap());
+        }
+        for off in [Some("0"), Some("false")] {
+            assert!(!mooncake_decode_after_prefill_from_env(off).unwrap());
+        }
+        assert!(mooncake_decode_after_prefill_from_env(Some("yes")).is_err());
     }
 
     #[tokio::test]
@@ -5265,7 +5599,7 @@ mod tests {
             for turn in 0..3 {
                 let request = json!({"model": "m", "prompt": format!("turn {turn}")});
                 let (prefill, decode, _attempt) = router
-                    .admit_discovered_pair(&request, "/v1/completions", Some(&headers))
+                    .admit_discovered_pair(&request, "/v1/completions", Some(&headers), false)
                     .await
                     .expect("a P/D pair should be admitted");
                 pairs.insert((prefill.url().to_owned(), decode.url().to_owned()));

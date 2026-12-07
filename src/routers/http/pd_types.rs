@@ -217,21 +217,80 @@ impl PdLoadManager {
             .or_default();
         d.pending_decode_requests += 1;
         d.publish(Stage::Decode, &decode.endpoint);
-        let attempt = PdAttempt(Arc::new(AttemptInner {
-            admitted_at: std::time::Instant::now(),
+        let attempt = self.new_attempt(
+            selection.prefill.endpoint.clone(),
+            selection.prefill.new_prefill_tokens,
+            Some((
+                selection.decode.endpoint.clone(),
+                selection.decode.affinity.clone(),
+            )),
+        );
+        Some((selection, attempt))
+    }
+
+    /// [jwmc2.2 D-after-P] Admit the Prefill stage only and leave the Decode
+    /// commitment open (`DecodeState::Unbound`).
+    ///
+    /// The selection still carries a Decode decision, but it is provisional:
+    /// nothing is charged for it and its affinity binding (if the policy took
+    /// one) is released at once. The provisional pick only proves that an
+    /// eligible Decode existed at admission; it must never be dispatched.
+    /// [`PdAttempt::commit_decode`] charges the Decode chosen after Prefill.
+    /// Same shape as upstream vllm-project/router `admit_deferred` (#500).
+    pub(super) fn admit_deferred(
+        &self,
+        select: impl FnOnce(&Loads) -> Option<PdSelection>,
+    ) -> Option<(PdSelection, PdAttempt)> {
+        let mut loads = self.loads.lock();
+        let selection = select(&loads)?;
+        let prefill = &selection.prefill;
+        let p = loads
+            .entry((Stage::Prefill, prefill.endpoint.clone()))
+            .or_default();
+        p.prefill_requests += 1;
+        if let Some(tokens) = prefill.new_prefill_tokens {
+            p.active_prefill_tokens += tokens;
+        } else {
+            p.unknown_prefill_requests += 1;
+        }
+        p.publish(Stage::Prefill, &prefill.endpoint);
+        if let Some(record) = &selection.decode.affinity {
+            record.release_ref();
+        }
+        let attempt = self.new_attempt(
+            selection.prefill.endpoint.clone(),
+            selection.prefill.new_prefill_tokens,
+            None,
+        );
+        Some((selection, attempt))
+    }
+
+    fn new_attempt(
+        &self,
+        prefill: PdEndpoint,
+        prefill_tokens: Option<u64>,
+        decode: Option<(PdEndpoint, Option<Arc<AffinityRecord>>)>,
+    ) -> PdAttempt {
+        let now = std::time::Instant::now();
+        let (decode_state, decode_endpoint, affinity) = match decode {
+            Some((endpoint, affinity)) => (DecodeState::Pending, Some(endpoint), affinity),
+            None => (DecodeState::Unbound, None, None),
+        };
+        PdAttempt(Arc::new(AttemptInner {
+            admitted_at: now,
             loads: self.loads.clone(),
-            prefill: selection.prefill.endpoint.clone(),
-            decode: selection.decode.endpoint.clone(),
+            prefill,
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
-            prefill_tokens: selection.prefill.new_prefill_tokens,
-            affinity: selection.decode.affinity.clone(),
+            prefill_tokens,
             state: Mutex::new(AttemptState {
                 prefill: true,
-                decode: DecodeState::Pending,
+                decode: decode_state,
+                decode_endpoint,
+                affinity,
+                pending_since: now,
             }),
-        }));
-        Some((selection, attempt))
+        }))
     }
 
     /// Charge a P/D pair the caller already bound.
@@ -257,20 +316,7 @@ impl PdLoadManager {
             d.pending_decode_requests += 1;
             d.publish(Stage::Decode, &decode);
         }
-        let attempt = PdAttempt(Arc::new(AttemptInner {
-            admitted_at: std::time::Instant::now(),
-            loads: self.loads.clone(),
-            prefill,
-            decode,
-            prefill_worker: Mutex::new(None),
-            decode_worker: Mutex::new(None),
-            prefill_tokens: None,
-            affinity: None,
-            state: Mutex::new(AttemptState {
-                prefill: true,
-                decode: DecodeState::Pending,
-            }),
-        }));
+        let attempt = self.new_attempt(prefill, None, Some((decode, None)));
         attempt.attach_workers(prefill_worker, decode_worker);
         attempt
     }
@@ -278,6 +324,8 @@ impl PdLoadManager {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodeState {
+    /// [jwmc2.2] Admitted by `admit_deferred`: no Decode is charged yet.
+    Unbound,
     Pending,
     Active,
     Finished,
@@ -287,18 +335,22 @@ enum DecodeState {
 struct AttemptState {
     prefill: bool,
     decode: DecodeState,
+    /// The charged Decode endpoint; `None` while `Unbound` (and after a
+    /// deferred attempt finished without a commitment).
+    decode_endpoint: Option<PdEndpoint>,
+    /// Decode binding held alive until this attempt finishes.
+    affinity: Option<Arc<AffinityRecord>>,
+    /// When the Decode charge started (admission, or the deferred commit).
+    pending_since: std::time::Instant,
 }
 
 struct AttemptInner {
     admitted_at: std::time::Instant,
     loads: Arc<Mutex<Loads>>,
     prefill: PdEndpoint,
-    decode: PdEndpoint,
     prefill_worker: Mutex<Option<Arc<dyn Worker>>>,
     decode_worker: Mutex<Option<Arc<dyn Worker>>>,
     prefill_tokens: Option<u64>,
-    /// Decode binding held alive until this attempt finishes.
-    affinity: Option<Arc<AffinityRecord>>,
     state: Mutex<AttemptState>,
 }
 
@@ -333,15 +385,19 @@ impl AttemptInner {
         if state.decode != DecodeState::Pending {
             return;
         }
+        let endpoint = state
+            .decode_endpoint
+            .clone()
+            .expect("pending decode endpoint");
         let mut loads = self.loads.lock();
         let load = loads
-            .get_mut(&(Stage::Decode, self.decode.clone()))
+            .get_mut(&(Stage::Decode, endpoint.clone()))
             .expect("admitted decode");
         load.pending_decode_requests -= 1;
         load.active_decode_requests += 1;
-        load.publish(Stage::Decode, &self.decode);
+        load.publish(Stage::Decode, &endpoint);
         metrics::histogram!("vllm_router_pd_decode_pending_seconds")
-            .record(self.admitted_at.elapsed().as_secs_f64());
+            .record(state.pending_since.elapsed().as_secs_f64());
         state.decode = DecodeState::Active;
     }
 
@@ -350,15 +406,24 @@ impl AttemptInner {
         if state.decode == DecodeState::Finished {
             return;
         }
+        if state.decode == DecodeState::Unbound {
+            // Deferred attempt that never committed a Decode: nothing charged.
+            state.decode = DecodeState::Finished;
+            return;
+        }
+        let endpoint = state
+            .decode_endpoint
+            .clone()
+            .expect("charged decode endpoint");
         let mut loads = self.loads.lock();
-        let key = (Stage::Decode, self.decode.clone());
+        let key = (Stage::Decode, endpoint.clone());
         if let Some(load) = loads.get_mut(&key) {
             match state.decode {
                 DecodeState::Pending => load.pending_decode_requests -= 1,
                 DecodeState::Active => load.active_decode_requests -= 1,
-                DecodeState::Finished => unreachable!(),
+                DecodeState::Unbound | DecodeState::Finished => unreachable!(),
             }
-            load.publish(Stage::Decode, &self.decode);
+            load.publish(Stage::Decode, &endpoint);
             if load.idle() {
                 loads.remove(&key);
             }
@@ -375,7 +440,7 @@ impl Drop for AttemptInner {
         self.finish_prefill();
         self.finish_decode();
         // Restart the binding's idle clock after this attempt finishes.
-        if let Some(record) = &self.affinity {
+        if let Some(record) = &self.state.get_mut().affinity {
             record.release_ref();
         }
     }
@@ -389,7 +454,6 @@ impl std::fmt::Debug for AttemptInner {
         formatter
             .debug_struct("AttemptInner")
             .field("prefill", &self.prefill)
-            .field("decode", &self.decode)
             .field("state", &self.state)
             .finish()
     }
@@ -417,10 +481,54 @@ impl PdAttempt {
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
     ) {
+        self.attach_prefill_worker(prefill_worker);
+        self.attach_decode_worker(decode_worker);
+    }
+
+    pub(super) fn attach_prefill_worker(&self, prefill_worker: Arc<dyn Worker>) {
         prefill_worker.increment_load();
-        decode_worker.increment_load();
         *self.0.prefill_worker.lock() = Some(prefill_worker);
+    }
+
+    pub(super) fn attach_decode_worker(&self, decode_worker: Arc<dyn Worker>) {
+        decode_worker.increment_load();
         *self.0.decode_worker.lock() = Some(decode_worker);
+    }
+
+    /// [jwmc2.2 D-after-P] Charge and bind the Decode chosen at dispatch time
+    /// (after Prefill returned) against the live ledger. Only legs already
+    /// committed to a Decode are in that ledger, so a least-occupancy policy
+    /// sees the legs sent (or about to be sent) to each Decode.
+    ///
+    /// The attempt state lock serializes this against the release paths: a
+    /// concurrent release either finishes first, so this finds a
+    /// non-`Unbound` state and charges nothing, or it waits and then releases
+    /// what was charged. Returns `None` when the attempt is not `Unbound` or
+    /// the selector refused every candidate (nothing is charged then).
+    /// Same shape as upstream vllm-project/router `commit_decode` (#500).
+    pub(super) fn commit_decode(
+        &self,
+        select: impl FnOnce(&Loads) -> Option<StageDecision>,
+    ) -> Option<StageDecision> {
+        let inner = &self.0;
+        let mut state = inner.state.lock();
+        if state.decode != DecodeState::Unbound {
+            return None;
+        }
+        let mut loads = inner.loads.lock();
+        let decision = select(&loads)?;
+        let d = loads
+            .entry((Stage::Decode, decision.endpoint.clone()))
+            .or_default();
+        d.pending_decode_requests += 1;
+        d.publish(Stage::Decode, &decision.endpoint);
+        state.decode_endpoint = Some(decision.endpoint.clone());
+        state.affinity = decision.affinity.clone();
+        state.pending_since = std::time::Instant::now();
+        state.decode = DecodeState::Pending;
+        metrics::histogram!("vllm_router_pd_decode_selection_gap_seconds")
+            .record(inner.admitted_at.elapsed().as_secs_f64());
+        Some(decision)
     }
 
     pub fn finish_prefill(&self) {
