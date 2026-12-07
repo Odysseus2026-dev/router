@@ -295,6 +295,7 @@ impl PdLoadManager {
                 pending_since: now,
                 decode_blocks: 0,
                 prefix_lease: None,
+                leg_lease: None,
             }),
         }))
     }
@@ -352,6 +353,8 @@ struct AttemptState {
     decode_blocks: u64,
     /// [jwmc2.2] Lease on the D rank's prefix record, held while D runs.
     prefix_lease: Option<super::pd_decode_prefix::DecodePrefixLease>,
+    /// [jwmc2.3] The leg's prompt length on its D engine, held while D runs.
+    leg_lease: Option<super::pd_decode_bucket::DecodeLegLease>,
 }
 
 struct AttemptInner {
@@ -445,6 +448,7 @@ impl AttemptInner {
         state.decode = DecodeState::Finished;
         // Releases the prefix record (inactive) once D is done.
         state.prefix_lease = None;
+        state.leg_lease = None;
     }
 }
 
@@ -514,6 +518,14 @@ impl PdAttempt {
         let mut state = self.0.state.lock();
         if matches!(state.decode, DecodeState::Pending | DecodeState::Active) {
             state.prefix_lease = Some(lease);
+        }
+    }
+
+    /// [jwmc2.3] Hold `lease` until D finishes (as `attach_prefix_lease`).
+    pub(super) fn attach_leg_lease(&self, lease: super::pd_decode_bucket::DecodeLegLease) {
+        let mut state = self.0.state.lock();
+        if matches!(state.decode, DecodeState::Pending | DecodeState::Active) {
+            state.leg_lease = Some(lease);
         }
     }
 

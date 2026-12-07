@@ -67,21 +67,31 @@ impl Default for DecodePrefixConfig {
 impl DecodePrefixConfig {
     /// `None` when switched off (`VLLM_ROUTER_DECODE_PREFIX_AWARE=0`).
     /// Unset = on. Malformed values are startup errors.
+    #[cfg(test)]
     pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let (on, config) = Self::from_env_with_switch(env)?;
+        Ok(on.then_some(config))
+    }
+
+    /// [jwmc2.3] The switch (the initial value of the runtime `prefix_aware`)
+    /// and the config, which is parsed (and checked) either way.
+    pub fn from_env_with_switch(
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<(bool, Self), String> {
         let get = |name: &str| {
             env(name)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        match get(PREFIX_AWARE_ENV).as_deref() {
-            None | Some("1") | Some("true") => {}
-            Some("0") | Some("false") => return Ok(None),
+        let on = match get(PREFIX_AWARE_ENV).as_deref() {
+            None | Some("1") | Some("true") => true,
+            Some("0") | Some("false") => false,
             Some(other) => {
                 return Err(format!(
                     "{PREFIX_AWARE_ENV}={other:?}: expected one of 0, 1, false, true"
                 ))
             }
-        }
+        };
         let mut config = Self::default();
         let num = |name: &str| -> Result<Option<f64>, String> {
             get(name)
@@ -118,7 +128,7 @@ impl DecodePrefixConfig {
         if let Some(ttl) = num(TTL_SECS_ENV)? {
             config.ttl = Duration::from_secs_f64(ttl);
         }
-        Ok(Some(config))
+        Ok((on, config))
     }
 }
 
@@ -404,6 +414,16 @@ impl DecodePrefixTable {
                 .insert((epoch, session.to_owned()));
             inner.reconcile(endpoint, self.config.capacity_blocks);
         }
+    }
+
+    /// [jwmc2.3] Forget every record (prefix awareness switched off at
+    /// runtime: nothing is recorded meanwhile, so a later switch-on must not
+    /// trust records older than that). Leases of running legs stay valid: a
+    /// late release of a forgotten record is a no-op.
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock();
+        inner.records.clear();
+        inner.ranks.clear();
     }
 
     /// `/finish_session`: forget every record of `session`.

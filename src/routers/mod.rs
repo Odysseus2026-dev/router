@@ -64,6 +64,19 @@ pub trait RouterTrait: Send + Sync + Debug + WorkerManagement {
         StatusCode::NOT_FOUND.into_response()
     }
 
+    /// [jwmc2.3] `GET /admin/pd_params` with the request's bearer token; the
+    /// router checks its admin key. 404 unless the router has runtime PD
+    /// tuning (vLLM PD, Mooncake sequential, D after P, kv_aware D).
+    fn pd_params(&self, _bearer: Option<&str>) -> Response {
+        StatusCode::NOT_FOUND.into_response()
+    }
+
+    /// [jwmc2.3] `POST /admin/pd_params` (raw JSON body, parsed after the
+    /// key check).
+    fn update_pd_params(&self, _bearer: Option<&str>, _body: &[u8]) -> Response {
+        StatusCode::NOT_FOUND.into_response()
+    }
+
     /// Route a health check request
     async fn health(&self, req: Request<Body>) -> Response;
 

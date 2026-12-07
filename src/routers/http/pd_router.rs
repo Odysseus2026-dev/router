@@ -202,6 +202,45 @@ pub(super) fn select_decode_stage(
     )
 }
 
+/// [jwmc2.3] `select_decode_stage` restricted first to the ranks the
+/// long-context placement prefers (with KV room); over every candidate when
+/// there is none or the restricted choice fails. The returned index is into
+/// `decode_workers`.
+pub(super) fn select_decode_stage_long(
+    loads: &Loads,
+    decode_workers: &[Arc<dyn Worker>],
+    decode_policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
+    long: Option<&super::pd_decode_bucket::LongRequest>,
+) -> Option<StageDecision> {
+    use super::pd_decode_bucket::record_long_decision;
+    let Some((long, placement)) =
+        long.and_then(|long| long.placement(loads).map(|placement| (long, placement)))
+    else {
+        return select_decode_stage(loads, decode_workers, decode_policy, context, prefix);
+    };
+    let outcome = match long.preferred_indices(&placement, loads, decode_workers) {
+        Ok(indices) => {
+            let subset: Vec<Arc<dyn Worker>> = indices
+                .iter()
+                .map(|&index| decode_workers[index].clone())
+                .collect();
+            match select_decode_stage(loads, &subset, decode_policy, context, prefix) {
+                Some(mut decision) => {
+                    decision.worker_index = indices[decision.worker_index];
+                    record_long_decision(placement.mode, placement.class, "preferred");
+                    return Some(decision);
+                }
+                None => "fallback_no_candidate",
+            }
+        }
+        Err(outcome) => outcome,
+    };
+    record_long_decision(placement.mode, placement.class, outcome);
+    select_decode_stage(loads, decode_workers, decode_policy, context, prefix)
+}
+
 fn select_stage(
     loads: &Loads,
     stage: Stage,
@@ -772,21 +811,26 @@ impl PdRouterBase {
         decode_workers: &[Arc<dyn Worker>],
         context: &PdRequestContext<'_>,
         prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
+        request_blocks: u64,
+        long: Option<&super::pd_decode_bucket::LongRequest>,
     ) -> Option<StageDecision> {
         let decode_policy = self.policy_registry.get_decode_policy();
-        let blocks = prefix.map_or(0, |prefix| prefix.request_blocks);
+        // [jwmc2.3] Charge the prompt blocks whenever they are known (prefix
+        // awareness may be off at runtime; the long placement checks KV room).
+        let blocks = prefix.map_or(request_blocks, |prefix| prefix.request_blocks);
         let decision = attempt.commit_decode(blocks, |loads| {
             if let Some(kv) =
                 kv_aware_ops(decode_policy.as_ref()).filter(|kv| kv.session_affinity_enabled())
             {
                 kv.reconcile_decode_workers(decode_workers);
             }
-            select_decode_stage(
+            select_decode_stage_long(
                 loads,
                 decode_workers,
                 decode_policy.as_ref(),
                 context,
                 prefix,
+                long,
             )
         })?;
         if let Some(outcome) = decision.affinity_outcome {

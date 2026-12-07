@@ -3,6 +3,7 @@
 use super::dp_utils;
 use super::logprobs_merge;
 use super::pd_cached_tokens;
+use super::pd_decode_bucket::{self, LongRequest, PdTuning, PdTuningParams};
 use super::pd_decode_prefix::{self, DecodePrefixConfig, DecodePrefixTable};
 use super::pd_membership::{
     self, base_urls, canonical_url, membership_config_from_env, EngineFacts, Member,
@@ -173,6 +174,9 @@ pub struct VllmPDRouter {
     /// [jwmc2.2] Prefix-aware kv_aware Decode choice after P
     /// (`VLLM_ROUTER_DECODE_PREFIX_AWARE`, default on with kv_aware D).
     decode_prefix: Option<Arc<DecodePrefixTable>>,
+    /// [jwmc2.3] Runtime PD tuning (prefix switch and credit, long-context
+    /// placement), `/admin/pd_params`; present exactly when `decode_prefix` is.
+    pd_tuning: Option<Arc<PdTuning>>,
     /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
@@ -1111,17 +1115,65 @@ impl VllmPDRouter {
         .await
     }
 
+    /// [jwmc2.3] The tuning state for `/admin/pd_params` after the admin key
+    /// check: 404 without runtime tuning, 403 without a configured key, 401
+    /// on a missing or wrong bearer token.
+    #[allow(clippy::result_large_err)]
+    fn pd_admin(&self, bearer: Option<&str>) -> Result<&Arc<PdTuning>, Response> {
+        let Some(tuning) = &self.pd_tuning else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                axum::Json(json!({
+                    "applies": false,
+                    "error": "no runtime PD tuning: needs Mooncake sequential dispatch, the D choice after P \
+                              and a kv_aware decode policy without session affinity",
+                })),
+            )
+                .into_response());
+        };
+        match tuning.check_admin(bearer) {
+            pd_decode_bucket::AdminAuth::Ok => Ok(tuning),
+            pd_decode_bucket::AdminAuth::NotConfigured => {
+                pd_decode_bucket::record_params_update("forbidden");
+                Err((
+                    StatusCode::FORBIDDEN,
+                    axum::Json(json!({
+                        "error": format!("no admin key configured ({} or --api-key)",
+                                         pd_decode_bucket::ADMIN_API_KEY_ENV),
+                    })),
+                )
+                    .into_response())
+            }
+            pd_decode_bucket::AdminAuth::Denied => {
+                pd_decode_bucket::record_params_update("unauthorized");
+                Err((
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({ "error": "missing or wrong admin key" })),
+                )
+                    .into_response())
+            }
+        }
+    }
+
     /// [jwmc2.2] The decode prefix table, when the D choice is made after P
     /// (Mooncake sequential) by kv_aware without session affinity. Its
     /// records of a session are dropped on every `/finish_session`.
-    fn decode_prefix_table(
-        config: Option<DecodePrefixConfig>,
+    /// [jwmc2.3] With it the runtime tuning state: the table exists whenever
+    /// the D choice qualifies, `VLLM_ROUTER_DECODE_PREFIX_AWARE` only sets the
+    /// initial `prefix_aware` (switchable at runtime); the long-context
+    /// placement starts from `VLLM_ROUTER_DECODE_LONG_*`.
+    #[allow(clippy::type_complexity)]
+    fn decode_tuning(
+        prefix: (bool, DecodePrefixConfig),
+        tuning_env: impl Fn(&str) -> Option<String>,
         ctx: &Arc<crate::server::AppContext>,
         kv_connector: KvConnector,
         mooncake_concurrent: bool,
         mooncake_decode_after_prefill: bool,
-    ) -> Option<Arc<DecodePrefixTable>> {
-        let config = config?;
+    ) -> Result<(Option<Arc<DecodePrefixTable>>, Option<Arc<PdTuning>>), String> {
+        let (prefix_aware, config) = prefix;
+        let params =
+            PdTuningParams::from_env(&tuning_env, prefix_aware, config.overlap_score_credit)?;
         let decode_policy = ctx.policy_registry.get_decode_policy();
         let applies = matches!(kv_connector, KvConnector::Mooncake)
             && !mooncake_concurrent
@@ -1129,17 +1181,35 @@ impl VllmPDRouter {
             && kv_aware_ops(decode_policy.as_ref())
                 .is_some_and(|kv| !kv.session_affinity_enabled());
         if !applies {
-            return None;
+            return Ok((None, None));
         }
         warn!(
-            "Decode choice after prefill is prefix-aware ({}=1): block_size {}, overlap_score_credit {}, \
+            "Decode choice after prefill is prefix-aware ({}={}): block_size {}, overlap_score_credit {}, \
              active_request_weight {}, capacity {:?} blocks per D rank, TTL {:?} (used without a capacity)",
             pd_decode_prefix::PREFIX_AWARE_ENV,
+            u8::from(prefix_aware),
             config.block_size,
             config.overlap_score_credit,
             config.active_request_weight,
             config.capacity_blocks,
             config.ttl
+        );
+        warn!(
+            "Decode long-context placement: long_mode {}, long_ctx_tokens {}, long_engines {:?}, long_frac {} \
+             (runtime: GET/POST /admin/pd_params)",
+            params.long_mode.as_str(),
+            params.long_ctx_tokens,
+            params.long_engines,
+            params.long_frac
+        );
+        let admin_key = tuning_env(pd_decode_bucket::ADMIN_API_KEY_ENV)
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| ctx.router_config.api_key.clone());
+        let tuning = PdTuning::new(
+            params,
+            config.block_size,
+            config.capacity_blocks.map(|blocks| blocks as u64),
+            admin_key,
         );
         let table = DecodePrefixTable::new(config);
         let hook_table = Arc::downgrade(&table);
@@ -1149,37 +1219,47 @@ impl VllmPDRouter {
                     table.forget_session(session_id);
                 }
             }));
-        Some(table)
+        Ok((Some(table), Some(tuning)))
+    }
+
+    /// [jwmc2.3] The prompt's token ids (`token_ids`), when the request has them.
+    fn request_token_ids(request: &Value) -> Option<Vec<u64>> {
+        request
+            .get("token_ids")?
+            .as_array()?
+            .iter()
+            .map(Value::as_u64)
+            .collect()
     }
 
     /// [jwmc2.2] Prefix inputs of a deferred D choice: the session
     /// (`x-session-id`), the prompt's token ids (`token_ids`), and the
-    /// estimated local hits on each candidate. `None` = plain kv_aware.
+    /// estimated local hits on each candidate. `None` = plain kv_aware
+    /// ([jwmc2.3] also when `prefix_aware` is off at runtime; the credit is
+    /// the runtime value).
     fn decode_prefix_inputs(
         &self,
         headers: Option<&HeaderMap>,
-        request: &Value,
+        tokens: Option<&[u64]>,
+        params: Option<&PdTuningParams>,
         candidates: &[Arc<dyn Worker>],
     ) -> Option<(String, Vec<u64>, pd_decode_prefix::DecodePrefixScores)> {
         let table = self.decode_prefix.as_ref()?;
+        let params = params.filter(|params| params.prefix_aware)?;
         let session = headers?
             .get("x-session-id")?
             .to_str()
             .ok()
             .filter(|session| !session.is_empty())?
             .to_owned();
-        let tokens: Vec<u64> = request
-            .get("token_ids")?
-            .as_array()?
-            .iter()
-            .map(Value::as_u64)
-            .collect::<Option<_>>()?;
-        let hashes = pd_decode_prefix::block_hashes(&tokens, table.config().block_size);
+        let tokens = tokens?;
+        let hashes = pd_decode_prefix::block_hashes(tokens, table.config().block_size);
         let endpoints: Vec<PdEndpoint> = candidates
             .iter()
             .map(|worker| PdEndpoint::for_worker(worker.as_ref()))
             .collect();
-        let scores = table.scores(&session, &hashes, tokens.len(), &endpoints);
+        let mut scores = table.scores(&session, &hashes, tokens.len(), &endpoints);
+        scores.overlap_score_credit = params.overlap_score_credit;
         Some((session, hashes, scores))
     }
 
@@ -1221,21 +1301,25 @@ impl VllmPDRouter {
     /// [jwmc2.2 D-after-P] The live Decode candidates and the membership
     /// revision they belong to: the discovery snapshot, or the registry's
     /// current Decode pool (runtime membership included), available only.
-    fn live_decode_candidates(&self) -> (Vec<Arc<dyn Worker>>, Option<u64>) {
+    /// [jwmc2.3] Also the D engines of that pool (base URLs, pool order,
+    /// unavailable ones included): the long-context placement's universe.
+    fn live_decode_candidates(&self) -> (Vec<Arc<dyn Worker>>, Option<u64>, Vec<String>) {
         if self.use_discovery {
             let decode = self.discovery_candidates(
                 self.service_registry
                     .get_instance_snapshots(ServiceType::Decode),
                 ServiceType::Decode,
             );
-            return (decode, None);
+            let engines = base_urls(&decode);
+            return (decode, None, engines);
         }
         let (_, all_decode, revision) = self.snapshot_pools();
+        let engines = base_urls(&all_decode);
         let decode = all_decode
             .into_iter()
             .filter(|worker| worker.is_available())
             .collect();
-        (decode, revision)
+        (decode, revision, engines)
     }
 
     /// [jwmc2.2 D-after-P] Choose and charge the Decode of a deferred attempt
@@ -1263,13 +1347,23 @@ impl VllmPDRouter {
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Option<(Arc<dyn Worker>, Option<u64>)> {
-        let (live, revision) = self.live_decode_candidates();
+        let (live, revision, engines) = self.live_decode_candidates();
         let not_prefill = |worker: &Arc<dyn Worker>| worker.base_url() != prefill.base_url();
         let live: Vec<Arc<dyn Worker>> = live.into_iter().filter(not_prefill).collect();
         let fallback: Vec<Arc<dyn Worker>> = [provisional.clone()]
             .into_iter()
             .filter(|worker| worker.is_available() && not_prefill(worker))
             .collect();
+        // [jwmc2.3] One snapshot of the runtime parameters per D choice.
+        let params = self.pd_tuning.as_ref().map(|tuning| tuning.params());
+        let tokens = self
+            .pd_tuning
+            .as_ref()
+            .and_then(|_| Self::request_token_ids(request));
+        let request_blocks = match (&self.pd_tuning, &tokens) {
+            (Some(tuning), Some(tokens)) => tokens.len().div_ceil(tuning.block_size()) as u64,
+            _ => 0,
+        };
         for (candidates, revision, outcome) in [
             (live, revision, None),
             (fallback, admission_revision, Some("fallback_provisional")),
@@ -1277,7 +1371,25 @@ impl VllmPDRouter {
             if candidates.is_empty() {
                 continue;
             }
-            let prefix = self.decode_prefix_inputs(headers, request, &candidates);
+            let prefix =
+                self.decode_prefix_inputs(headers, tokens.as_deref(), params.as_ref(), &candidates);
+            // The long-context placement applies to the live pool only (the
+            // provisional fallback is a single engine).
+            let long = match (&self.pd_tuning, &params, &tokens, outcome) {
+                (Some(tuning), Some(params), Some(tokens), None)
+                    if params.long_mode != pd_decode_bucket::LongMode::Off =>
+                {
+                    Some(LongRequest {
+                        tuning: tuning.clone(),
+                        view: tuning.engine_view(params.long_ctx_tokens),
+                        params: params.clone(),
+                        universe: engines.clone(),
+                        prompt_tokens: tokens.len() as u64,
+                        request_blocks,
+                    })
+                }
+                _ => None,
+            };
             let decision = self
                 .with_policy_context(
                     &[],
@@ -1293,6 +1405,8 @@ impl VllmPDRouter {
                             &candidates,
                             context,
                             prefix.as_ref().map(|(_, _, scores)| scores),
+                            request_blocks,
+                            long.as_ref(),
                         )
                     },
                 )
@@ -1305,6 +1419,9 @@ impl VllmPDRouter {
             if let (Some(table), Some((session, hashes, _))) = (&self.decode_prefix, prefix) {
                 let endpoint = PdEndpoint::for_worker(worker.as_ref());
                 attempt.attach_prefix_lease(table.record(&session, &endpoint, hashes));
+            }
+            if let (Some(tuning), Some(tokens)) = (&self.pd_tuning, &tokens) {
+                attempt.attach_leg_lease(tuning.record_leg(worker.base_url(), tokens.len() as u64));
             }
             let outcome = outcome.unwrap_or(
                 if PdEndpoint::for_worker(worker.as_ref())
@@ -3022,13 +3139,14 @@ impl VllmPDRouter {
                 .ok()
                 .as_deref(),
         )?;
-        let decode_prefix = Self::decode_prefix_table(
-            DecodePrefixConfig::from_env(|name| std::env::var(name).ok())?,
+        let (decode_prefix, pd_tuning) = Self::decode_tuning(
+            DecodePrefixConfig::from_env_with_switch(|name| std::env::var(name).ok())?,
+            |name| std::env::var(name).ok(),
             ctx,
             kv_connector,
             mooncake_concurrent,
             mooncake_decode_after_prefill,
-        );
+        )?;
         if matches!(kv_connector, KvConnector::Mooncake) && !mooncake_concurrent {
             warn!(
                 "Mooncake P/D dispatch: sequential, decode chosen {} ({MOONCAKE_DECODE_AFTER_PREFILL_ENV}={})",
@@ -3099,6 +3217,7 @@ impl VllmPDRouter {
                 mooncake_concurrent,
                 mooncake_decode_after_prefill,
                 decode_prefix,
+                pd_tuning,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend: crate::backend::EngineFrontend::new(),
                 membership: None,
@@ -3249,6 +3368,7 @@ impl VllmPDRouter {
                 mooncake_concurrent,
                 mooncake_decode_after_prefill,
                 decode_prefix,
+                pd_tuning,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
                 membership,
@@ -3335,6 +3455,55 @@ impl RouterTrait for VllmPDRouter {
             Ok(revision) => axum::Json(json!({ "revision": revision })).into_response(),
             Err(error) => error.into_response(),
         }
+    }
+
+    fn pd_params(&self, bearer: Option<&str>) -> Response {
+        match self.pd_admin(bearer) {
+            Ok(tuning) => axum::Json(tuning.snapshot()).into_response(),
+            Err(response) => response,
+        }
+    }
+
+    fn update_pd_params(&self, bearer: Option<&str>, body: &[u8]) -> Response {
+        let tuning = match self.pd_admin(bearer) {
+            Ok(tuning) => tuning,
+            Err(response) => return response,
+        };
+        let refuse = |error: String| {
+            warn!("PD params update refused (POST /admin/pd_params): {error}");
+            pd_decode_bucket::record_params_update("rejected");
+            (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": error })),
+            )
+                .into_response()
+        };
+        let body: Value = match serde_json::from_slice(body) {
+            Ok(body) => body,
+            Err(error) => return refuse(format!("body is not JSON: {error}")),
+        };
+        let (old, new, changes) = match tuning.update(&body) {
+            Ok(updated) => updated,
+            Err(error) => return refuse(error),
+        };
+        if old.prefix_aware && !new.prefix_aware {
+            if let Some(table) = &self.decode_prefix {
+                table.clear();
+            }
+        }
+        for (key, old, new) in &changes {
+            warn!("PD params (POST /admin/pd_params): {key} {old} -> {new}");
+        }
+        pd_decode_bucket::record_params_update(if changes.is_empty() {
+            "unchanged"
+        } else {
+            "applied"
+        });
+        let changed: serde_json::Map<String, Value> = changes
+            .into_iter()
+            .map(|(key, old, new)| (key.to_string(), json!({ "old": old, "new": new })))
+            .collect();
+        axum::Json(json!({ "params": new.to_json(), "changed": changed })).into_response()
     }
 
     async fn health(&self, req: Request<Body>) -> Response {

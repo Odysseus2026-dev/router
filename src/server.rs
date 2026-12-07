@@ -667,6 +667,38 @@ async fn post_pd_membership(
     state.router.update_pd_membership(body).await
 }
 
+/// [jwmc2.3] The bearer token of `Authorization: Bearer <token>`.
+fn bearer_token(headers: &http::HeaderMap) -> Option<&str> {
+    headers
+        .get(http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+}
+
+/// [jwmc2.3] GET /admin/pd_params: the runtime PD tuning values (admin key).
+async fn get_pd_params(State(state): State<Arc<AppState>>, headers: http::HeaderMap) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    state.router.pd_params(bearer_token(&headers))
+}
+
+/// [jwmc2.3] POST /admin/pd_params {"overlap_score_credit": .., "prefix_aware": ..,
+/// "long_mode": "off"|"bucket"|"match", "long_ctx_tokens": .., "long_engines": ..|null,
+/// "long_frac": ..}: checked whole, applied atomically (admin key).
+async fn post_pd_params(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    state.router.update_pd_params(bearer_token(&headers), &body)
+}
+
 // ---------- Worker management endpoints (RESTful) ----------
 
 /// POST /workers - Add a new worker with full configuration
@@ -960,7 +992,8 @@ pub fn build_app_with_wasm_middleware(
         .route("/flush_cache", post(flush_cache))
         .route("/get_loads", get(get_loads))
         .route("/scheduling/diagnostics", get(scheduling_diagnostics))
-        .route("/finish_session", post(finish_session));
+        .route("/finish_session", post(finish_session))
+        .route("/admin/pd_params", get(get_pd_params).post(post_pd_params));
     // Registered only when on: otherwise the path keeps its old fallback.
     let admin_routes = if app_state.router.pd_membership().is_some() {
         admin_routes.route(
