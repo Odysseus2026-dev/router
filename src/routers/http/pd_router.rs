@@ -117,6 +117,7 @@ pub(super) fn select_decode_stage(
     decode_workers: &[Arc<dyn Worker>],
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
+    prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
 ) -> Option<StageDecision> {
     let decode_endpoints: Vec<_> = decode_workers
         .iter()
@@ -144,6 +145,51 @@ pub(super) fn select_decode_stage(
         .collect();
     if decode_indices.is_empty() {
         return None;
+    }
+    // [jwmc2.2] Prefix-aware kv_aware Decode: Dynamo's decode cost with cache
+    // credit, argmin with kv_aware's rotating ties (temperature 0).
+    if let (Some(prefix), Some(kv)) = (prefix, kv_aware_ops(decode_policy)) {
+        let costs: Vec<f64> = decode_indices
+            .iter()
+            .map(|&index| {
+                let endpoint = &decode_endpoints[index];
+                let load = loads
+                    .get(&(Stage::Decode, endpoint.clone()))
+                    .copied()
+                    .unwrap_or_default();
+                prefix.cost(endpoint, load.decode_blocks, load.occupancy(Stage::Decode))
+            })
+            .collect();
+        // Integral at the default weights; milli-block resolution otherwise.
+        let ranks: Vec<usize> = costs
+            .iter()
+            .map(|cost| (cost * 1000.0).round() as usize)
+            .collect();
+        let picked = kv.pick_decode(&ranks)?;
+        let worker_index = decode_indices[picked];
+        crate::metrics::RouterMetrics::record_prefix_routing_decision(
+            "kv_aware",
+            "decode",
+            if prefix
+                .overlap_blocks
+                .get(&decode_endpoints[worker_index])
+                .is_some_and(|blocks| *blocks > 0)
+            {
+                "prefix_hit"
+            } else {
+                "prefix_miss"
+            },
+        );
+        return Some(StageDecision {
+            fallback_reason: None,
+            credited_prefix_tokens: None,
+            worker_index,
+            endpoint: decode_endpoints[worker_index].clone(),
+            score: Some(costs[picked]),
+            new_prefill_tokens: None,
+            affinity_outcome: None,
+            affinity: None,
+        });
     }
     select_stage(
         loads,
@@ -725,15 +771,23 @@ impl PdRouterBase {
         attempt: &PdAttempt,
         decode_workers: &[Arc<dyn Worker>],
         context: &PdRequestContext<'_>,
+        prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
     ) -> Option<StageDecision> {
         let decode_policy = self.policy_registry.get_decode_policy();
-        let decision = attempt.commit_decode(|loads| {
+        let blocks = prefix.map_or(0, |prefix| prefix.request_blocks);
+        let decision = attempt.commit_decode(blocks, |loads| {
             if let Some(kv) =
                 kv_aware_ops(decode_policy.as_ref()).filter(|kv| kv.session_affinity_enabled())
             {
                 kv.reconcile_decode_workers(decode_workers);
             }
-            select_decode_stage(loads, decode_workers, decode_policy.as_ref(), context)
+            select_decode_stage(
+                loads,
+                decode_workers,
+                decode_policy.as_ref(),
+                context,
+                prefix,
+            )
         })?;
         if let Some(outcome) = decision.affinity_outcome {
             crate::metrics::RouterMetrics::record_pd_affinity_decision("decode", outcome);
@@ -3107,7 +3161,9 @@ mod admission_tests {
 
     fn commit(attempt: &PdAttempt, d: &[Arc<dyn Worker>]) -> Option<StageDecision> {
         let policy = KvAwarePolicy::default();
-        attempt.commit_decode(|loads| select_decode_stage(loads, d, &policy, &context()))
+        attempt.commit_decode(0, |loads| {
+            select_decode_stage(loads, d, &policy, &context(), None)
+        })
     }
 
     #[test]
@@ -3221,6 +3277,51 @@ mod admission_tests {
         assert!(commit(&attempt, &d).is_some());
         drop(attempt);
         assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn prefix_aware_decode_scores_blocks_minus_local_hits_and_rotates_ties() {
+        use super::super::pd_decode_prefix::DecodePrefixScores;
+        let manager = Arc::new(PdLoadManager::default());
+        let policy = KvAwarePolicy::default();
+        let d = pool("d", 3);
+        let ep = |i: usize| PdEndpoint::for_worker(d[i].as_ref());
+        let scores = |overlap: Vec<(usize, u64)>| DecodePrefixScores {
+            request_blocks: 10,
+            overlap_blocks: overlap.into_iter().map(|(i, b)| (ep(i), b)).collect(),
+            overlap_score_credit: 1.0,
+            active_request_weight: 0.0,
+        };
+        let commit_with = |prefix: &DecodePrefixScores| {
+            let (_, attempt) = admit_deferred(&manager, &pool("p", 1), &d);
+            attempt.finish_prefill();
+            let decision = attempt
+                .commit_decode(prefix.request_blocks, |loads| {
+                    select_decode_stage(loads, &d, &policy, &context(), Some(prefix))
+                })
+                .unwrap();
+            (decision, attempt)
+        };
+        // Idle pool: the rank holding 8 of 10 blocks wins (cost 2 vs 10).
+        let (first, held) = commit_with(&scores(vec![(1, 8)]));
+        assert_eq!((first.endpoint.clone(), first.score), (ep(1), Some(2.0)));
+        assert_eq!(sample(&manager, Stage::Decode, &ep(1)).decode_blocks, 10);
+        // d1 now carries 10 active blocks: 10 + 10 - 8 = 12 > 10 elsewhere.
+        let (second, _held2) = commit_with(&scores(vec![(1, 8)]));
+        assert_ne!(second.endpoint, ep(1));
+        assert_eq!(second.score, Some(10.0));
+        // A big local hit still beats load: 10 + 10 - 10 = 10 vs d2 10 -> tie
+        // between d1 and the idle rank; ties rotate, never error.
+        let (third, _held3) = commit_with(&scores(vec![(1, 10)]));
+        assert!(
+            third.endpoint == ep(1)
+                || sample(&manager, Stage::Decode, &third.endpoint).decode_blocks == 10
+        );
+        drop(held);
+        assert_eq!(
+            sample(&manager, Stage::Decode, &ep(1)).decode_blocks,
+            if third.endpoint == ep(1) { 10 } else { 0 }
+        );
     }
 
     #[test]

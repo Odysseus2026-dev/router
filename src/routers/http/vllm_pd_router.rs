@@ -3,6 +3,7 @@
 use super::dp_utils;
 use super::logprobs_merge;
 use super::pd_cached_tokens;
+use super::pd_decode_prefix::{self, DecodePrefixConfig, DecodePrefixTable};
 use super::pd_membership::{
     self, base_urls, canonical_url, membership_config_from_env, EngineFacts, Member,
     MembershipConfig, MembershipError, MembershipRequest, PdMembership,
@@ -169,6 +170,9 @@ pub struct VllmPDRouter {
     /// [jwmc2.2] Mooncake sequential: choose D after P returned
     /// (`VLLM_ROUTER_MOONCAKE_DECODE_AFTER_PREFILL`, default on).
     mooncake_decode_after_prefill: bool,
+    /// [jwmc2.2] Prefix-aware kv_aware Decode choice after P
+    /// (`VLLM_ROUTER_DECODE_PREFIX_AWARE`, default on with kv_aware D).
+    decode_prefix: Option<Arc<DecodePrefixTable>>,
     /// NIXL push identity per prefill base_url and dp_rank; never held across an await.
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
@@ -1107,6 +1111,78 @@ impl VllmPDRouter {
         .await
     }
 
+    /// [jwmc2.2] The decode prefix table, when the D choice is made after P
+    /// (Mooncake sequential) by kv_aware without session affinity. Its
+    /// records of a session are dropped on every `/finish_session`.
+    fn decode_prefix_table(
+        config: Option<DecodePrefixConfig>,
+        ctx: &Arc<crate::server::AppContext>,
+        kv_connector: KvConnector,
+        mooncake_concurrent: bool,
+        mooncake_decode_after_prefill: bool,
+    ) -> Option<Arc<DecodePrefixTable>> {
+        let config = config?;
+        let decode_policy = ctx.policy_registry.get_decode_policy();
+        let applies = matches!(kv_connector, KvConnector::Mooncake)
+            && !mooncake_concurrent
+            && mooncake_decode_after_prefill
+            && kv_aware_ops(decode_policy.as_ref())
+                .is_some_and(|kv| !kv.session_affinity_enabled());
+        if !applies {
+            return None;
+        }
+        warn!(
+            "Decode choice after prefill is prefix-aware ({}=1): block_size {}, overlap_score_credit {}, \
+             active_request_weight {}, capacity {:?} blocks per D rank, TTL {:?} (used without a capacity)",
+            pd_decode_prefix::PREFIX_AWARE_ENV,
+            config.block_size,
+            config.overlap_score_credit,
+            config.active_request_weight,
+            config.capacity_blocks,
+            config.ttl
+        );
+        let table = DecodePrefixTable::new(config);
+        let hook_table = Arc::downgrade(&table);
+        ctx.policy_registry
+            .add_session_end_hook(Arc::new(move |session_id: &str| {
+                if let Some(table) = hook_table.upgrade() {
+                    table.forget_session(session_id);
+                }
+            }));
+        Some(table)
+    }
+
+    /// [jwmc2.2] Prefix inputs of a deferred D choice: the session
+    /// (`x-session-id`), the prompt's token ids (`token_ids`), and the
+    /// estimated local hits on each candidate. `None` = plain kv_aware.
+    fn decode_prefix_inputs(
+        &self,
+        headers: Option<&HeaderMap>,
+        request: &Value,
+        candidates: &[Arc<dyn Worker>],
+    ) -> Option<(String, Vec<u64>, pd_decode_prefix::DecodePrefixScores)> {
+        let table = self.decode_prefix.as_ref()?;
+        let session = headers?
+            .get("x-session-id")?
+            .to_str()
+            .ok()
+            .filter(|session| !session.is_empty())?
+            .to_owned();
+        let tokens: Vec<u64> = request
+            .get("token_ids")?
+            .as_array()?
+            .iter()
+            .map(Value::as_u64)
+            .collect::<Option<_>>()?;
+        let hashes = pd_decode_prefix::block_hashes(&tokens, table.config().block_size);
+        let endpoints: Vec<PdEndpoint> = candidates
+            .iter()
+            .map(|worker| PdEndpoint::for_worker(worker.as_ref()))
+            .collect();
+        let scores = table.scores(&session, &hashes, tokens.len(), &endpoints);
+        Some((session, hashes, scores))
+    }
+
     /// [jwmc2.2 D-after-P] Mooncake sequential dispatch defers the Decode
     /// choice until the Prefill leg returned. Program turns (D bound by
     /// affinity), gRPC pools and concurrent dispatch keep the admission pair.
@@ -1201,6 +1277,7 @@ impl VllmPDRouter {
             if candidates.is_empty() {
                 continue;
             }
+            let prefix = self.decode_prefix_inputs(headers, request, &candidates);
             let decision = self
                 .with_policy_context(
                     &[],
@@ -1211,8 +1288,12 @@ impl VllmPDRouter {
                     true,
                     None,
                     |context| {
-                        self.pd_router
-                            .select_and_commit_decode(attempt, &candidates, context)
+                        self.pd_router.select_and_commit_decode(
+                            attempt,
+                            &candidates,
+                            context,
+                            prefix.as_ref().map(|(_, _, scores)| scores),
+                        )
                     },
                 )
                 .await;
@@ -1221,6 +1302,10 @@ impl VllmPDRouter {
             else {
                 continue;
             };
+            if let (Some(table), Some((session, hashes, _))) = (&self.decode_prefix, prefix) {
+                let endpoint = PdEndpoint::for_worker(worker.as_ref());
+                attempt.attach_prefix_lease(table.record(&session, &endpoint, hashes));
+            }
             let outcome = outcome.unwrap_or(
                 if PdEndpoint::for_worker(worker.as_ref())
                     == PdEndpoint::for_worker(provisional.as_ref())
@@ -2937,6 +3022,13 @@ impl VllmPDRouter {
                 .ok()
                 .as_deref(),
         )?;
+        let decode_prefix = Self::decode_prefix_table(
+            DecodePrefixConfig::from_env(|name| std::env::var(name).ok())?,
+            ctx,
+            kv_connector,
+            mooncake_concurrent,
+            mooncake_decode_after_prefill,
+        );
         if matches!(kv_connector, KvConnector::Mooncake) && !mooncake_concurrent {
             warn!(
                 "Mooncake P/D dispatch: sequential, decode chosen {} ({MOONCAKE_DECODE_AFTER_PREFILL_ENV}={})",
@@ -3006,6 +3098,7 @@ impl VllmPDRouter {
                 mooncake_prefill_info: Arc::new(Mutex::new(HashMap::new())),
                 mooncake_concurrent,
                 mooncake_decode_after_prefill,
+                decode_prefix,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend: crate::backend::EngineFrontend::new(),
                 membership: None,
@@ -3155,6 +3248,7 @@ impl VllmPDRouter {
                 mooncake_prefill_info,
                 mooncake_concurrent,
                 mooncake_decode_after_prefill,
+                decode_prefix,
                 nixl_prefill_info: RwLock::new(HashMap::new()),
                 grpc_frontend,
                 membership,
@@ -4034,6 +4128,16 @@ impl VllmPDRouter {
             gone_decode.extend(joining_decode);
             prefill_policy.purge_workers(&gone_prefill);
             decode_policy.purge_workers(&gone_decode);
+            // [jwmc2.2] Engines that left or joined Decode lose their prefix records.
+            if let Some(table) = &self.decode_prefix {
+                table.retain_engines(
+                    &old_decode
+                        .iter()
+                        .filter(|url| new_d.contains(*url))
+                        .cloned()
+                        .collect(),
+                );
+            }
             for worker in joining {
                 self.pd_router.register_and_notify(worker);
             }

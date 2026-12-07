@@ -36,7 +36,14 @@ pub struct PolicyRegistry {
     /// Affinity table shared by every KV-aware policy this registry creates,
     /// bounding affinity state across models.
     kv_affinity_table: Arc<KvAffinityTable>,
+
+    /// [jwmc2.2] Extra per-session state outside the policies (the PD
+    /// router's decode prefix records), dropped on `finish_session`.
+    session_end_hooks: Arc<RwLock<Vec<SessionEndHook>>>,
 }
+
+/// Called with the session id of every `/finish_session`.
+pub type SessionEndHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl PolicyRegistry {
     /// Create a new PolicyRegistry with a default policy
@@ -60,7 +67,13 @@ impl PolicyRegistry {
             prefill_policy: Arc::new(RwLock::new(None)),
             decode_policy: Arc::new(RwLock::new(None)),
             kv_affinity_table,
+            session_end_hooks: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    /// [jwmc2.2] Run `hook` on every `finish_session`.
+    pub fn add_session_end_hook(&self, hook: SessionEndHook) {
+        self.session_end_hooks.write().unwrap().push(hook);
     }
 
     /// Called when a worker is added
@@ -295,6 +308,10 @@ impl PolicyRegistry {
         }
         if let Some(policy) = self.decode_policy.read().unwrap().as_ref() {
             policy.finish_session(session_id);
+        }
+
+        for hook in self.session_end_hooks.read().unwrap().iter() {
+            hook(session_id);
         }
     }
 

@@ -1,1 +1,1 @@
-__version__ = "0.1.17+jwmc2.1"
+__version__ = "0.1.17+jwmc2.2"

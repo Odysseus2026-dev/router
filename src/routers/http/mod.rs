@@ -7,6 +7,7 @@ mod epd;
 pub mod logprobs_merge;
 pub mod openai_router;
 mod pd_cached_tokens;
+mod pd_decode_prefix;
 mod pd_kv_state;
 pub mod pd_membership;
 mod pd_program_adapter;

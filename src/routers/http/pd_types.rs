@@ -71,6 +71,9 @@ pub struct PdLoadSample {
     pub unknown_prefill_requests: usize,
     pub pending_decode_requests: usize,
     pub active_decode_requests: usize,
+    /// [jwmc2.2] Prompt blocks of the committed (pending + active) D legs
+    /// (charged only by the deferred commit with prefix awareness on).
+    pub decode_blocks: u64,
 }
 
 impl PdLoadSample {
@@ -123,6 +126,7 @@ impl PdLoadSample {
             && self.unknown_prefill_requests == 0
             && self.pending_decode_requests == 0
             && self.active_decode_requests == 0
+            && self.decode_blocks == 0
     }
 }
 
@@ -289,6 +293,8 @@ impl PdLoadManager {
                 decode_endpoint,
                 affinity,
                 pending_since: now,
+                decode_blocks: 0,
+                prefix_lease: None,
             }),
         }))
     }
@@ -342,6 +348,10 @@ struct AttemptState {
     affinity: Option<Arc<AffinityRecord>>,
     /// When the Decode charge started (admission, or the deferred commit).
     pending_since: std::time::Instant,
+    /// [jwmc2.2] Prompt blocks charged to the Decode endpoint.
+    decode_blocks: u64,
+    /// [jwmc2.2] Lease on the D rank's prefix record, held while D runs.
+    prefix_lease: Option<super::pd_decode_prefix::DecodePrefixLease>,
 }
 
 struct AttemptInner {
@@ -423,6 +433,7 @@ impl AttemptInner {
                 DecodeState::Active => load.active_decode_requests -= 1,
                 DecodeState::Unbound | DecodeState::Finished => unreachable!(),
             }
+            load.decode_blocks -= state.decode_blocks;
             load.publish(Stage::Decode, &endpoint);
             if load.idle() {
                 loads.remove(&key);
@@ -432,6 +443,8 @@ impl AttemptInner {
             worker.decrement_load();
         }
         state.decode = DecodeState::Finished;
+        // Releases the prefix record (inactive) once D is done.
+        state.prefix_lease = None;
     }
 }
 
@@ -495,6 +508,15 @@ impl PdAttempt {
         *self.0.decode_worker.lock() = Some(decode_worker);
     }
 
+    /// [jwmc2.2] Hold `lease` until D finishes; dropped at once when the
+    /// attempt's Decode already finished (released by a racing cleanup).
+    pub(super) fn attach_prefix_lease(&self, lease: super::pd_decode_prefix::DecodePrefixLease) {
+        let mut state = self.0.state.lock();
+        if matches!(state.decode, DecodeState::Pending | DecodeState::Active) {
+            state.prefix_lease = Some(lease);
+        }
+    }
+
     /// [jwmc2.2 D-after-P] Charge and bind the Decode chosen at dispatch time
     /// (after Prefill returned) against the live ledger. Only legs already
     /// committed to a Decode are in that ledger, so a least-occupancy policy
@@ -508,6 +530,7 @@ impl PdAttempt {
     /// Same shape as upstream vllm-project/router `commit_decode` (#500).
     pub(super) fn commit_decode(
         &self,
+        decode_blocks: u64,
         select: impl FnOnce(&Loads) -> Option<StageDecision>,
     ) -> Option<StageDecision> {
         let inner = &self.0;
@@ -521,7 +544,9 @@ impl PdAttempt {
             .entry((Stage::Decode, decision.endpoint.clone()))
             .or_default();
         d.pending_decode_requests += 1;
+        d.decode_blocks += decode_blocks;
         d.publish(Stage::Decode, &decision.endpoint);
+        state.decode_blocks = decode_blocks;
         state.decode_endpoint = Some(decision.endpoint.clone());
         state.affinity = decision.affinity.clone();
         state.pending_since = std::time::Instant::now();

@@ -7322,7 +7322,7 @@ dependencies = [
 
 [[package]]
 name = "vllm_router_rs"
-version = "0.1.17+jwmc2.1"
+version = "0.1.17+jwmc2.2"
 dependencies = [
  "aho-corasick",
  "anyhow",

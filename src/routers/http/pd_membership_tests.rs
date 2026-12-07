@@ -19,6 +19,8 @@ pub(super) struct Leg {
     pub(super) remote_engine_id: Option<String>,
     /// [jwmc2.2] The leg's X-Request-Id.
     pub(super) request_id: Option<String>,
+    /// [jwmc2.2] The leg's X-data-parallel-rank.
+    pub(super) dp_rank: Option<usize>,
 }
 
 #[derive(Default)]
@@ -59,6 +61,9 @@ async fn engine_leg(
         request_id: headers
             .get("x-request-id")
             .map(|v| v.to_str().unwrap().to_string()),
+        dp_rank: headers
+            .get("x-data-parallel-rank")
+            .map(|v| v.to_str().unwrap().parse().unwrap()),
     });
     let held = *e.hold_role.lock() == role
         && e.hold
@@ -188,6 +193,13 @@ pub(super) async fn build_router(
         .unwrap();
     router.mooncake_concurrent = concurrent;
     router.mooncake_decode_after_prefill = decode_after_prefill;
+    router.decode_prefix = VllmPDRouter::decode_prefix_table(
+        DecodePrefixConfig::from_env(|_| None).unwrap(),
+        &ctx,
+        KvConnector::Mooncake,
+        concurrent,
+        decode_after_prefill,
+    );
     if membership {
         let config = MembershipConfig {
             initial_revision: 0,
@@ -857,4 +869,168 @@ async fn membership_refuses_kv_aware_prefill_and_decode_session_affinity() {
         error.contains("kv_aware P/D policy not supported"),
         "{error}"
     );
+}
+
+// ---- [jwmc2.2] prefix-aware Decode choice after P ----
+
+async fn send_tokens(router: &VllmPDRouter, tokens: &[u64], session: &str) -> (StatusCode, String) {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", session.parse().unwrap());
+    let response = router
+        .route_transparent(
+            Some(&headers),
+            "/v1/completions",
+            &Method::POST,
+            json!({"model": "m", "prompt": "x", "token_ids": tokens, "max_tokens": 2}),
+        )
+        .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn kv_aware_router(
+    prefill: &[&Arc<FakeEngine>],
+    decode: &[&Arc<FakeEngine>],
+    standby: &[&Arc<FakeEngine>],
+) -> Arc<VllmPDRouter> {
+    build_router(
+        prefill,
+        decode,
+        standby,
+        Arc::new(ConsistentHashPolicy::new()),
+        Arc::new(crate::policies::KvAwarePolicy::default()),
+        true,
+        false,
+        true,
+    )
+    .await
+    .unwrap()
+}
+
+fn d_legs(engines: &[&Arc<FakeEngine>]) -> Vec<(String, Option<usize>)> {
+    engines
+        .iter()
+        .flat_map(|e| {
+            e.legs
+                .lock()
+                .iter()
+                .filter(|leg| leg.role == "D")
+                .map(|leg| (e.name.clone(), leg.dp_rank))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn d_endpoint(e: &Arc<FakeEngine>, rank: Option<usize>) -> PdEndpoint {
+    PdEndpoint {
+        http_url: e.url.clone(),
+        dp_rank: rank,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefix_aware_decode_keeps_a_growing_session_on_its_rank_until_finish_session() {
+    let (a, b, c) = (
+        fake_engine("A", true).await,
+        fake_engine("B", true).await,
+        fake_engine("C", true).await,
+    );
+    let router = kv_aware_router(&[&a], &[&b, &c], &[]).await;
+    let table = router
+        .decode_prefix
+        .clone()
+        .expect("prefix-aware kv_aware D is on by default");
+    let mut tokens: Vec<u64> = (0..300).collect();
+    for turn in 0..6 {
+        let (status, body) = send_tokens(&router, &tokens, "s").await;
+        assert_eq!(status, StatusCode::OK, "turn {turn}: {body}");
+        tokens.extend((0..100).map(|i| 10_000 * (turn + 1) + i));
+    }
+    let legs = d_legs(&[&b, &c]);
+    assert_eq!(legs.len(), 6);
+    assert!(legs.iter().all(|leg| leg == &legs[0]), "{legs:?}");
+    let (name, rank) = legs[0].clone();
+    let engine = if name == "B" { &b } else { &c };
+    let endpoint = d_endpoint(engine, rank);
+    assert_eq!(table.record_len("s", &endpoint), Some(800 / 64));
+    // Plain kv_aware without the table would rotate the session over ranks.
+    // A sync's /finish_session forgets the session's prefix (new cache salt).
+    router.policy_registry.finish_session("s");
+    assert_eq!(table.record_len("s", &endpoint), None);
+    assert_eq!(table.resident_blocks(&endpoint), 0);
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefix_aware_decode_forgets_an_engine_that_leaves_decode() {
+    let (a, b, c) = (
+        fake_engine("A", true).await,
+        fake_engine("B", true).await,
+        fake_engine("C", true).await,
+    );
+    let router = kv_aware_router(&[&a], &[&b], &[&c]).await;
+    let table = router.decode_prefix.clone().unwrap();
+    let tokens: Vec<u64> = (0..256).collect();
+    assert_eq!(send_tokens(&router, &tokens, "s").await.0, StatusCode::OK);
+    let rank = b
+        .legs
+        .lock()
+        .iter()
+        .find(|l| l.role == "D")
+        .unwrap()
+        .dp_rank;
+    let on_b = d_endpoint(&b, rank);
+    assert_eq!(table.resident_blocks(&on_b), 4);
+    // Role switch: B leaves D (D -> P), C joins D; B's records go.
+    let (status, _) = post_membership(&router, 0, urls(&[&a, &b]), urls(&[&c])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(table.resident_blocks(&on_b), 0);
+    assert_eq!(table.record_len("s", &on_b), None);
+    // And back: an engine re-joining D starts empty too.
+    assert_eq!(send_tokens(&router, &tokens, "s").await.0, StatusCode::OK);
+    let (status, _) = post_membership(&router, 1, urls(&[&a]), urls(&[&b])).await;
+    assert_eq!(status, StatusCode::OK);
+    let rank_c = c
+        .legs
+        .lock()
+        .iter()
+        .find(|l| l.role == "D")
+        .unwrap()
+        .dp_rank;
+    assert_eq!(table.resident_blocks(&d_endpoint(&c, rank_c)), 0);
+    assert_eq!(table.resident_blocks(&on_b), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefix_aware_decode_is_off_with_the_switch_or_without_kv_aware() {
+    let (a, b) = (fake_engine("A", true).await, fake_engine("B", true).await);
+    let ch = build_router(
+        &[&a],
+        &[&b],
+        &[],
+        Arc::new(ConsistentHashPolicy::new()),
+        Arc::new(ConsistentHashPolicy::new()),
+        true,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(ch.decode_prefix.is_none());
+    let no_dafterp = build_router(
+        &[&a],
+        &[&b],
+        &[],
+        Arc::new(ConsistentHashPolicy::new()),
+        Arc::new(crate::policies::KvAwarePolicy::default()),
+        true,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(no_dafterp.decode_prefix.is_none());
 }
