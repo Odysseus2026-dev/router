@@ -83,7 +83,7 @@ pub const OUTPUT_TOKENS_RANGE: (u64, u64) = (0, 1_048_576);
 pub const CAPACITY_TOKENS_RANGE: (u64, u64) = (1, 1 << 40);
 
 pub const DEFAULT_ALPHA: f64 = 0.5;
-pub const DEFAULT_BETA: f64 = 0.0;
+pub const DEFAULT_BETA: f64 = 0.5;
 
 /// What a rank's KV is compared with inside its engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

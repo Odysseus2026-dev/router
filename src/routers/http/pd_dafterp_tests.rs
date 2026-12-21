@@ -827,7 +827,7 @@ async fn pd_params_need_the_admin_key_and_refuse_bad_values_whole() {
         got["params"],
         json!({"prefix_aware": true, "overlap_score_credit": 1.0, "long_mode": "off",
                "long_ctx_tokens": 120000, "long_engines": 3, "long_frac": 0.3,
-               "kv_balance": false, "kv_balance_alpha": 0.5, "kv_balance_engine_beta": 0.0,
+               "kv_balance": false, "kv_balance_alpha": 0.5, "kv_balance_engine_beta": 0.5,
                "kv_balance_output_tokens": 0, "kv_balance_capacity_tokens": null,
                "kv_balance_rank_ref": "max"})
     );

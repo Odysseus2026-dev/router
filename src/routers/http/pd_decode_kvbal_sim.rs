@@ -598,7 +598,7 @@ fn kvbal_sim_small_balance_lowers_rank_imbalance_and_bucket_isolates_long() {
     };
     let trace = Trace::synthetic(400, 5);
     let k = bucket_k(&trace, cfg.engines);
-    let results: Vec<(Arm, Report)> = arms(k, (0.5, 0.0))
+    let results: Vec<(Arm, Report)> = arms(k, (0.5, 0.5))
         .into_iter()
         .map(|arm| {
             let r = run(&cfg, &trace, &arm);
@@ -670,19 +670,19 @@ fn kvbal_sim_report() {
     for trace in &traces {
         let k = bucket_k(trace, cfg.engines);
         out += &format!("\n{}{TABLE_HEAD}\n", header(&cfg, trace, k));
-        let mut list = arms(k, (0.5, 0.0));
+        let mut list = arms(k, (0.5, 0.5));
         list.push(Arm {
             name: "balance a1 (no bucket)".into(),
             prefix: true,
             bucket: None,
-            balance: Some((1.0, 0.0)),
+            balance: Some((1.0, 0.5)),
             rank_ref: super::pd_decode_kvbal::RankRef::Max,
         });
         list.push(Arm {
             name: "bucket + balance a1".into(),
             prefix: true,
             bucket: Some(k),
-            balance: Some((1.0, 0.0)),
+            balance: Some((1.0, 0.5)),
             rank_ref: super::pd_decode_kvbal::RankRef::Max,
         });
         for arm in list {
