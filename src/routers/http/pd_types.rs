@@ -109,6 +109,11 @@ impl PdLoadSample {
                     "vllm_router_pd_active_decode_requests",
                     self.active_decode_requests as f64,
                 );
+                // [KVBAL] committed prompt blocks (x block size = KV tokens)
+                record(
+                    "vllm_router_pd_decode_committed_blocks",
+                    self.decode_blocks as f64,
+                );
             }
         }
     }

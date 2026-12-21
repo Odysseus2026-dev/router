@@ -184,6 +184,20 @@ pub(super) fn select_decode_stage(
     context: &PdRequestContext<'_>,
     prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
 ) -> Option<StageDecision> {
+    select_decode_stage_kv(loads, decode_workers, decode_policy, context, prefix, None)
+}
+
+/// [KVBAL] `select_decode_stage` with the optional KV balance (`balance`:
+/// the request's inputs and whether a set where no rank fits is refused,
+/// `strict`, instead of taking the least overflow). `None` = unchanged.
+pub(super) fn select_decode_stage_kv(
+    loads: &Loads,
+    decode_workers: &[Arc<dyn Worker>],
+    decode_policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
+    balance: Option<(&super::pd_decode_kvbal::KvBalanceRequest, bool)>,
+) -> Option<StageDecision> {
     let decode_endpoints: Vec<_> = decode_workers
         .iter()
         .map(|worker| PdEndpoint::for_worker(worker.as_ref()))
@@ -210,6 +224,63 @@ pub(super) fn select_decode_stage(
         .collect();
     if decode_indices.is_empty() {
         return None;
+    }
+    // [KVBAL] KV balance on top of the kv_aware D cost (session affinity
+    // keeps its own sticky choice).
+    if let (Some((balance, strict)), Some(kv)) = (
+        balance,
+        kv_aware_ops(decode_policy).filter(|kv| !kv.session_affinity_enabled()),
+    ) {
+        let candidates: Vec<PdEndpoint> = decode_indices
+            .iter()
+            .map(|&index| decode_endpoints[index].clone())
+            .collect();
+        let base: Vec<f64> = candidates
+            .iter()
+            .map(|endpoint| {
+                let load = loads
+                    .get(&(Stage::Decode, endpoint.clone()))
+                    .copied()
+                    .unwrap_or_default();
+                match prefix {
+                    Some(prefix) => {
+                        prefix.cost(endpoint, load.decode_blocks, load.occupancy(Stage::Decode))
+                    }
+                    // kv_aware's least committed legs, the incoming one included
+                    None => (load.occupancy(Stage::Decode) + 1) as f64,
+                }
+            })
+            .collect();
+        let balanced = super::pd_decode_kvbal::balance(balance, loads, &candidates, &base);
+        let (picked, outcome) = balanced.pick(strict, |ranks| kv.pick_decode(ranks))?;
+        let worker_index = decode_indices[picked];
+        balanced.publish(outcome, &candidates[picked]);
+        crate::metrics::RouterMetrics::record_prefix_routing_decision(
+            "kv_aware",
+            "decode",
+            match prefix {
+                Some(prefix)
+                    if prefix
+                        .overlap_blocks
+                        .get(&candidates[picked])
+                        .is_some_and(|blocks| *blocks > 0) =>
+                {
+                    "prefix_hit"
+                }
+                Some(_) => "prefix_miss",
+                None => "occupancy",
+            },
+        );
+        return Some(StageDecision {
+            fallback_reason: None,
+            credited_prefix_tokens: None,
+            worker_index,
+            endpoint: candidates[picked].clone(),
+            score: Some(balanced.costs[picked]),
+            new_prefill_tokens: None,
+            affinity_outcome: None,
+            affinity: None,
+        });
     }
     // [jwmc2.2] Prefix-aware kv_aware Decode: Dynamo's decode cost with cache
     // credit, argmin with kv_aware's rotating ties (temperature 0).
@@ -278,12 +349,23 @@ pub(super) fn select_decode_stage_long(
     context: &PdRequestContext<'_>,
     prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
     long: Option<&super::pd_decode_bucket::LongRequest>,
+    balance: Option<&super::pd_decode_kvbal::KvBalanceRequest>,
 ) -> Option<StageDecision> {
     use super::pd_decode_bucket::record_long_decision;
+    // [KVBAL] Over every candidate the least overflow is taken when no rank
+    // fits; inside the preferred set that falls back to every candidate.
+    let everywhere = balance.map(|balance| (balance, false));
     let Some((long, placement)) =
         long.and_then(|long| long.placement(loads).map(|placement| (long, placement)))
     else {
-        return select_decode_stage(loads, decode_workers, decode_policy, context, prefix);
+        return select_decode_stage_kv(
+            loads,
+            decode_workers,
+            decode_policy,
+            context,
+            prefix,
+            everywhere,
+        );
     };
     let outcome = match long.preferred_indices(&placement, loads, decode_workers) {
         Ok(indices) => {
@@ -291,7 +373,9 @@ pub(super) fn select_decode_stage_long(
                 .iter()
                 .map(|&index| decode_workers[index].clone())
                 .collect();
-            match select_decode_stage(loads, &subset, decode_policy, context, prefix) {
+            let preferred = balance.map(|balance| (balance, true));
+            match select_decode_stage_kv(loads, &subset, decode_policy, context, prefix, preferred)
+            {
                 Some(mut decision) => {
                     decision.worker_index = indices[decision.worker_index];
                     record_long_decision(placement.mode, placement.class, "preferred");
@@ -303,7 +387,14 @@ pub(super) fn select_decode_stage_long(
         Err(outcome) => outcome,
     };
     record_long_decision(placement.mode, placement.class, outcome);
-    select_decode_stage(loads, decode_workers, decode_policy, context, prefix)
+    select_decode_stage_kv(
+        loads,
+        decode_workers,
+        decode_policy,
+        context,
+        prefix,
+        everywhere,
+    )
 }
 
 fn select_stage(
@@ -881,6 +972,7 @@ impl PdRouterBase {
         prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
         request_blocks: u64,
         long: Option<&super::pd_decode_bucket::LongRequest>,
+        balance: Option<&super::pd_decode_kvbal::KvBalanceRequest>,
     ) -> Option<StageDecision> {
         let decode_policy = self.policy_registry.get_decode_policy();
         // [jwmc2.3] Charge the prompt blocks whenever they are known (prefix
@@ -899,6 +991,7 @@ impl PdRouterBase {
                 context,
                 prefix,
                 long,
+                balance,
             )
         })?;
         if let Some(outcome) = decision.affinity_outcome {

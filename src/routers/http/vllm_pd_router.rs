@@ -1494,6 +1494,7 @@ impl VllmPDRouter {
                             prefix.as_ref().map(|(_, _, scores)| scores),
                             request_blocks,
                             long.as_ref(),
+                            None,
                         )
                     },
                 )
