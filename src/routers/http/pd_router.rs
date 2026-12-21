@@ -40,6 +40,30 @@ pub(super) fn select_pd_pair(
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<PdSelection> {
+    select_pd_pair_binding(
+        loads,
+        prefill_workers,
+        decode_workers,
+        prefill_policy,
+        decode_policy,
+        context,
+        true,
+    )
+}
+
+/// [S11-F4] `select_pd_pair` with upstream vllm-project/router #500's
+/// `bind_decode` switch (07c20da, src/routers/http/pd_router.rs:108-150):
+/// `false` = the deferred admission, whose D pick is provisional and is made
+/// by `provisional_decode` without consulting the decode policy.
+pub(super) fn select_pd_pair_binding(
+    loads: &Loads,
+    prefill_workers: &[Arc<dyn Worker>],
+    decode_workers: &[Arc<dyn Worker>],
+    prefill_policy: &dyn LoadBalancingPolicy,
+    decode_policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    bind_decode: bool,
+) -> Option<PdSelection> {
     // Admission must not switch an endpoint between aggregate and per-rank
     // accounting while requests are live. Index existing granularities once
     // instead of rescanning every load key for every candidate.
@@ -96,7 +120,143 @@ pub(super) fn select_pd_pair(
         prefill_policy,
         context,
     )?;
-    let decode = select_stage(
+    let decode = if bind_decode {
+        select_stage(
+            loads,
+            Stage::Decode,
+            decode_workers,
+            &decode_endpoints,
+            &decode_indices,
+            decode_policy,
+            context,
+        )?
+    } else {
+        // [S11-F4, upstream #500] The deferred pickup is provisional: it only
+        // proves an eligible D exists and seeds the request identity. Scoring
+        // it through the policy would consume the decode tie cursor, so the
+        // commitment -- which advances the cursor itself -- would start one
+        // tick late and break the tie rotation (every other tied D rank only).
+        provisional_decode(loads, &decode_endpoints, &decode_indices)?
+    };
+
+    Some(PdSelection { prefill, decode })
+}
+
+/// [S11-F4] Deterministic stand-in for a decode decision that will be taken
+/// later (upstream vllm-project/router 07c20da `provisional_decode`,
+/// src/routers/http/pd_router.rs:154-184, verbatim): the lowest projected
+/// occupancy, first index on a tie, and no policy state consulted, so a pick
+/// that may be discarded cannot bias later decisions.
+fn provisional_decode(
+    loads: &Loads,
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+) -> Option<StageDecision> {
+    let (worker_index, endpoint) = indices
+        .iter()
+        .map(|&index| (index, endpoints[index].clone()))
+        .min_by_key(|(_, endpoint)| {
+            loads
+                .get(&(Stage::Decode, endpoint.clone()))
+                .copied()
+                .unwrap_or_default()
+                .occupancy(Stage::Decode)
+        })?;
+    Some(StageDecision {
+        fallback_reason: None,
+        credited_prefix_tokens: None,
+        worker_index,
+        endpoint,
+        score: None,
+        new_prefill_tokens: None,
+        affinity_outcome: None,
+        affinity: None,
+    })
+}
+
+/// [jwmc2.2 D-after-P] Decode-only selection over the supplied (live) load
+/// snapshot, with the same eligibility rules and decode-stage policy logic as
+/// `select_pd_pair`. Used for the deferred Decode commitment after Prefill.
+pub(super) fn select_decode_stage(
+    loads: &Loads,
+    decode_workers: &[Arc<dyn Worker>],
+    decode_policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
+) -> Option<StageDecision> {
+    let decode_endpoints: Vec<_> = decode_workers
+        .iter()
+        .map(|worker| PdEndpoint::for_worker(worker.as_ref()))
+        .collect();
+    let decode_indices: Vec<usize> = decode_workers
+        .iter()
+        .zip(&decode_endpoints)
+        .enumerate()
+        .filter(|(_, (worker, endpoint))| {
+            // Same rule as select_pd_pair: never switch an endpoint between
+            // aggregate and per-rank accounting while requests are live.
+            let granularity_matches = !loads.keys().any(|(stage, live)| {
+                *stage == Stage::Decode
+                    && live.http_url == endpoint.http_url
+                    && live.dp_rank.is_some() != endpoint.dp_rank.is_some()
+            });
+            worker.is_available()
+                && granularity_matches
+                && context.model_id.is_none_or(|model| {
+                    worker.model_id() == "unknown" || worker.model_id() == model
+                })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if decode_indices.is_empty() {
+        return None;
+    }
+    // [jwmc2.2] Prefix-aware kv_aware Decode: Dynamo's decode cost with cache
+    // credit, argmin with kv_aware's rotating ties (temperature 0).
+    if let (Some(prefix), Some(kv)) = (prefix, kv_aware_ops(decode_policy)) {
+        let costs: Vec<f64> = decode_indices
+            .iter()
+            .map(|&index| {
+                let endpoint = &decode_endpoints[index];
+                let load = loads
+                    .get(&(Stage::Decode, endpoint.clone()))
+                    .copied()
+                    .unwrap_or_default();
+                prefix.cost(endpoint, load.decode_blocks, load.occupancy(Stage::Decode))
+            })
+            .collect();
+        // Integral at the default weights; milli-block resolution otherwise.
+        let ranks: Vec<usize> = costs
+            .iter()
+            .map(|cost| (cost * 1000.0).round() as usize)
+            .collect();
+        let picked = kv.pick_decode(&ranks)?;
+        let worker_index = decode_indices[picked];
+        crate::metrics::RouterMetrics::record_prefix_routing_decision(
+            "kv_aware",
+            "decode",
+            if prefix
+                .overlap_blocks
+                .get(&decode_endpoints[worker_index])
+                .is_some_and(|blocks| *blocks > 0)
+            {
+                "prefix_hit"
+            } else {
+                "prefix_miss"
+            },
+        );
+        return Some(StageDecision {
+            fallback_reason: None,
+            credited_prefix_tokens: None,
+            worker_index,
+            endpoint: decode_endpoints[worker_index].clone(),
+            score: Some(costs[picked]),
+            new_prefill_tokens: None,
+            affinity_outcome: None,
+            affinity: None,
+        });
+    }
+    select_stage(
         loads,
         Stage::Decode,
         decode_workers,
@@ -104,9 +264,46 @@ pub(super) fn select_pd_pair(
         &decode_indices,
         decode_policy,
         context,
-    )?;
+    )
+}
 
-    Some(PdSelection { prefill, decode })
+/// [jwmc2.3] `select_decode_stage` restricted first to the ranks the
+/// long-context placement prefers (with KV room); over every candidate when
+/// there is none or the restricted choice fails. The returned index is into
+/// `decode_workers`.
+pub(super) fn select_decode_stage_long(
+    loads: &Loads,
+    decode_workers: &[Arc<dyn Worker>],
+    decode_policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
+    long: Option<&super::pd_decode_bucket::LongRequest>,
+) -> Option<StageDecision> {
+    use super::pd_decode_bucket::record_long_decision;
+    let Some((long, placement)) =
+        long.and_then(|long| long.placement(loads).map(|placement| (long, placement)))
+    else {
+        return select_decode_stage(loads, decode_workers, decode_policy, context, prefix);
+    };
+    let outcome = match long.preferred_indices(&placement, loads, decode_workers) {
+        Ok(indices) => {
+            let subset: Vec<Arc<dyn Worker>> = indices
+                .iter()
+                .map(|&index| decode_workers[index].clone())
+                .collect();
+            match select_decode_stage(loads, &subset, decode_policy, context, prefix) {
+                Some(mut decision) => {
+                    decision.worker_index = indices[decision.worker_index];
+                    record_long_decision(placement.mode, placement.class, "preferred");
+                    return Some(decision);
+                }
+                None => "fallback_no_candidate",
+            }
+        }
+        Err(outcome) => outcome,
+    };
+    record_long_decision(placement.mode, placement.class, outcome);
+    select_decode_stage(loads, decode_workers, decode_policy, context, prefix)
 }
 
 fn select_stage(
@@ -624,6 +821,93 @@ impl PdRouterBase {
             );
         }
         admitted
+    }
+
+    /// [jwmc2.2 D-after-P] Admission for a deferred Decode: the same pair
+    /// selection as `select_and_admit` (so an eligible Decode must exist), but
+    /// only Prefill is charged; the Decode pick is provisional and returned
+    /// for logging and the request id only.
+    pub(super) fn select_and_admit_deferred(
+        &self,
+        prefill_workers: &[Arc<dyn Worker>],
+        decode_workers: &[Arc<dyn Worker>],
+        context: &PdRequestContext<'_>,
+    ) -> Option<(PdSelection, PdAttempt)> {
+        let prefill_policy = self.policy_registry.get_prefill_policy();
+        let decode_policy = self.policy_registry.get_decode_policy();
+        let admitted = self.pd_load.admit_deferred(|loads| {
+            // [S11-F4] provisional D: the decode policy is not consulted
+            // (its tie cursor advances once per request, at the commit)
+            select_pd_pair_binding(
+                loads,
+                prefill_workers,
+                decode_workers,
+                prefill_policy.as_ref(),
+                decode_policy.as_ref(),
+                context,
+                false,
+            )
+        });
+        if let Some((selection, attempt)) = &admitted {
+            if kv_aware_ops(prefill_policy.as_ref()).is_some() {
+                crate::metrics::RouterMetrics::record_pd_kv_decision(
+                    selection.prefill.new_prefill_tokens,
+                    selection.prefill.credited_prefix_tokens,
+                    selection.prefill.fallback_reason,
+                );
+            }
+            if let Some(prefill_worker) = prefill_workers.get(selection.prefill.worker_index) {
+                attempt.attach_prefill_worker(prefill_worker.clone());
+            }
+            debug!(
+                version = 1,
+                route = context.route,
+                prefill_policy = prefill_policy.name(),
+                decode_policy = decode_policy.name(),
+                ?selection,
+                "P/D admission (decode deferred until prefill returns)"
+            );
+        }
+        admitted
+    }
+
+    /// [jwmc2.2 D-after-P] Choose and charge the Decode of a deferred attempt
+    /// against the live ledger and the live Decode pool.
+    pub(super) fn select_and_commit_decode(
+        &self,
+        attempt: &PdAttempt,
+        decode_workers: &[Arc<dyn Worker>],
+        context: &PdRequestContext<'_>,
+        prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
+        request_blocks: u64,
+        long: Option<&super::pd_decode_bucket::LongRequest>,
+    ) -> Option<StageDecision> {
+        let decode_policy = self.policy_registry.get_decode_policy();
+        // [jwmc2.3] Charge the prompt blocks whenever they are known (prefix
+        // awareness may be off at runtime; the long placement checks KV room).
+        let blocks = prefix.map_or(request_blocks, |prefix| prefix.request_blocks);
+        let decision = attempt.commit_decode(blocks, |loads| {
+            if let Some(kv) =
+                kv_aware_ops(decode_policy.as_ref()).filter(|kv| kv.session_affinity_enabled())
+            {
+                kv.reconcile_decode_workers(decode_workers);
+            }
+            select_decode_stage_long(
+                loads,
+                decode_workers,
+                decode_policy.as_ref(),
+                context,
+                prefix,
+                long,
+            )
+        })?;
+        if let Some(outcome) = decision.affinity_outcome {
+            crate::metrics::RouterMetrics::record_pd_affinity_decision("decode", outcome);
+        }
+        if let Some(decode_worker) = decode_workers.get(decision.worker_index) {
+            attempt.attach_decode_worker(decode_worker.clone());
+        }
+        Some(decision)
     }
 
     // Private helper method to perform health check on a new server
@@ -2936,6 +3220,241 @@ mod admission_tests {
         attempt.finish_prefill();
         attempt.release();
         attempt.begin_decode();
+        assert!(manager.snapshot().is_empty());
+    }
+
+    // ---- [jwmc2.2 D-after-P] deferred Decode commitment ----
+
+    fn admit_deferred(
+        manager: &Arc<PdLoadManager>,
+        p: &[Arc<dyn Worker>],
+        d: &[Arc<dyn Worker>],
+    ) -> (PdSelection, PdAttempt) {
+        let policy = KvAwarePolicy::default();
+        manager
+            .admit_deferred(|loads| select_pd_pair(loads, p, d, &policy, &policy, &context()))
+            .unwrap()
+    }
+
+    fn commit(attempt: &PdAttempt, d: &[Arc<dyn Worker>]) -> Option<StageDecision> {
+        let policy = KvAwarePolicy::default();
+        attempt.commit_decode(0, |loads| {
+            select_decode_stage(loads, d, &policy, &context(), None)
+        })
+    }
+
+    #[test]
+    fn deferred_admission_charges_prefill_only_until_decode_commit() {
+        let manager = Arc::new(PdLoadManager::default());
+        let d = pool("d", 2);
+        let (selection, attempt) = admit_deferred(&manager, &pool("p", 1), &d);
+        // Only P is in the ledger; the provisional D is not charged.
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(
+            sample(&manager, Stage::Prefill, &selection.prefill.endpoint).prefill_requests,
+            1
+        );
+        assert!(snapshot.keys().all(|(stage, _)| *stage == Stage::Prefill));
+        attempt.finish_prefill();
+        assert!(manager.snapshot().is_empty());
+        let decision = commit(&attempt, &d).expect("a decode commits");
+        assert_eq!(
+            sample(&manager, Stage::Decode, &decision.endpoint).pending_decode_requests,
+            1
+        );
+        // A second commit of the same attempt charges nothing.
+        assert!(commit(&attempt, &d).is_none());
+        attempt.begin_decode();
+        assert_eq!(
+            sample(&manager, Stage::Decode, &decision.endpoint).active_decode_requests,
+            1
+        );
+        attempt.finish_decode();
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn deferred_decode_follows_committed_legs_not_in_flight_prefills() {
+        // Pair-at-admission: three in-flight P legs reserve D0, D1, D0 (pending)
+        // before any of them reaches D. Deferred: those P legs reserve nothing,
+        // so the D chosen after P sees only legs actually committed to a D.
+        let manager = Arc::new(PdLoadManager::default());
+        let p = pool("p", 4);
+        let d = pool("d", 2);
+        let in_flight: Vec<_> = (0..3).map(|_| admit_deferred(&manager, &p, &d)).collect();
+        assert!(manager
+            .snapshot()
+            .keys()
+            .all(|(stage, _)| *stage == Stage::Prefill));
+        // One leg is already decoding on d1.
+        let (_, busy) = admit_deferred(&manager, &p, &d);
+        busy.finish_prefill();
+        let d1_only = vec![d[1].clone()];
+        let busy_decision = commit(&busy, &d1_only).unwrap();
+        busy.begin_decode();
+        assert_eq!(
+            busy_decision.endpoint,
+            PdEndpoint::for_worker(d[1].as_ref())
+        );
+        // The next P to return goes to the idle d0, then ties rotate.
+        let (_, attempt) = &in_flight[0];
+        attempt.finish_prefill();
+        let first = commit(attempt, &d).unwrap();
+        assert_eq!(first.endpoint, PdEndpoint::for_worker(d[0].as_ref()));
+        let (_, attempt) = &in_flight[1];
+        attempt.finish_prefill();
+        commit(attempt, &d).unwrap();
+        // d0 and d1 were tied at one committed leg each: either may take it,
+        // and the third in-flight P leg still holds no D reservation.
+        let occupancy = |index: usize| {
+            sample(
+                &manager,
+                Stage::Decode,
+                &PdEndpoint::for_worker(d[index].as_ref()),
+            )
+            .occupancy(Stage::Decode)
+        };
+        let mut both = [occupancy(0), occupancy(1)];
+        both.sort();
+        assert_eq!(both, [1, 2]);
+        drop(in_flight);
+        drop(busy);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn deferred_attempt_released_before_commit_frees_prefill_and_never_charges_decode() {
+        let manager = Arc::new(PdLoadManager::default());
+        let d = pool("d", 1);
+        let (_, attempt) = admit_deferred(&manager, &pool("p", 1), &d);
+        let clone = attempt.clone();
+        attempt.release();
+        assert!(manager.snapshot().is_empty());
+        // A release (client gone, prefill error) wins over a late commit.
+        assert!(commit(&clone, &d).is_none());
+        assert!(manager.snapshot().is_empty());
+        drop(clone);
+        drop(attempt);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn deferred_commit_with_no_eligible_decode_charges_nothing_and_can_retry() {
+        let manager = Arc::new(PdLoadManager::default());
+        let d = pool("d", 1);
+        let (_, attempt) = admit_deferred(&manager, &pool("p", 1), &d);
+        attempt.finish_prefill();
+        assert!(commit(&attempt, &[]).is_none());
+        d[0].set_healthy(false);
+        assert!(commit(&attempt, &d).is_none());
+        assert!(manager.snapshot().is_empty());
+        // A later candidate set (the fallback) can still commit the attempt.
+        d[0].set_healthy(true);
+        assert!(commit(&attempt, &d).is_some());
+        drop(attempt);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn prefix_aware_decode_scores_blocks_minus_local_hits_and_rotates_ties() {
+        use super::super::pd_decode_prefix::DecodePrefixScores;
+        let manager = Arc::new(PdLoadManager::default());
+        let policy = KvAwarePolicy::default();
+        let d = pool("d", 3);
+        let ep = |i: usize| PdEndpoint::for_worker(d[i].as_ref());
+        let scores = |overlap: Vec<(usize, u64)>| DecodePrefixScores {
+            request_blocks: 10,
+            overlap_blocks: overlap.into_iter().map(|(i, b)| (ep(i), b)).collect(),
+            overlap_score_credit: 1.0,
+            active_request_weight: 0.0,
+        };
+        let commit_with = |prefix: &DecodePrefixScores| {
+            let (_, attempt) = admit_deferred(&manager, &pool("p", 1), &d);
+            attempt.finish_prefill();
+            let decision = attempt
+                .commit_decode(prefix.request_blocks, |loads| {
+                    select_decode_stage(loads, &d, &policy, &context(), Some(prefix))
+                })
+                .unwrap();
+            (decision, attempt)
+        };
+        // Idle pool: the rank holding 8 of 10 blocks wins (cost 2 vs 10).
+        let (first, held) = commit_with(&scores(vec![(1, 8)]));
+        assert_eq!((first.endpoint.clone(), first.score), (ep(1), Some(2.0)));
+        assert_eq!(sample(&manager, Stage::Decode, &ep(1)).decode_blocks, 10);
+        // d1 now carries 10 active blocks: 10 + 10 - 8 = 12 > 10 elsewhere.
+        let (second, _held2) = commit_with(&scores(vec![(1, 8)]));
+        assert_ne!(second.endpoint, ep(1));
+        assert_eq!(second.score, Some(10.0));
+        // A big local hit still beats load: 10 + 10 - 10 = 10 vs d2 10 -> tie
+        // between d1 and the idle rank; ties rotate, never error.
+        let (third, _held3) = commit_with(&scores(vec![(1, 10)]));
+        assert!(
+            third.endpoint == ep(1)
+                || sample(&manager, Stage::Decode, &third.endpoint).decode_blocks == 10
+        );
+        drop(held);
+        assert_eq!(
+            sample(&manager, Stage::Decode, &ep(1)).decode_blocks,
+            if third.endpoint == ep(1) { 10 } else { 0 }
+        );
+    }
+
+    /// [S11-F4] Adapted from upstream vllm-project/router 07c20da
+    /// `provisional_decode_pick_does_not_consume_the_tie_cursor`
+    /// (src/routers/http/pd_router.rs:3015-3058): our ledger commits through
+    /// `PdAttempt::commit_decode` instead of `manager.commit_decode`.
+    #[test]
+    fn provisional_decode_pick_does_not_consume_the_tie_cursor() {
+        let manager = Arc::new(PdLoadManager::default());
+        let p = pool("p", 1);
+        let d = pool("d", 2);
+        let policy = KvAwarePolicy::default();
+        let deferred = |loads: &Loads| {
+            select_pd_pair_binding(loads, &p, &d, &policy, &policy, &context(), false)
+        };
+        // A pickup that may be discarded must leave the policy untouched, or
+        // the commitment starts one tie step late and the rotation degrades.
+        let provisional: Vec<_> = (0..3)
+            .map(|_| {
+                let (selection, attempt) = manager.admit_deferred(deferred).unwrap();
+                drop(attempt);
+                selection.decode.endpoint.http_url
+            })
+            .collect();
+        assert!(
+            provisional.windows(2).all(|pair| pair[0] == pair[1]),
+            "provisional pick moved: {provisional:?}"
+        );
+        // The commitment advances the cursor once per request, so idle ties rotate.
+        let committed: Vec<_> = (0..2)
+            .map(|_| {
+                let (_, attempt) = manager.admit_deferred(deferred).unwrap();
+                attempt.finish_prefill();
+                attempt
+                    .commit_decode(0, |loads| {
+                        select_decode_stage(loads, &d, &policy, &context(), None)
+                    })
+                    .expect("the commitment should land")
+                    .endpoint
+                    .http_url
+            })
+            .collect();
+        assert_ne!(committed[0], committed[1]);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn deferred_admission_still_requires_an_eligible_decode() {
+        let manager = Arc::new(PdLoadManager::default());
+        let policy = KvAwarePolicy::default();
+        let p = pool("p", 1);
+        let d = pool("d", 1);
+        d[0].set_healthy(false);
+        assert!(manager
+            .admit_deferred(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context()))
+            .is_none());
         assert!(manager.snapshot().is_empty());
     }
 

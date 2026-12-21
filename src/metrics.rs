@@ -590,6 +590,14 @@ impl RouterMetrics {
         .increment(1);
     }
 
+    /// [jwmc2.2] Decode committed after Prefill returned: `same` / `changed`
+    /// versus the provisional admission pick, or `empty` (no eligible D).
+    pub fn record_pd_decode_commit(outcome: &str) {
+        counter!("vllm_router_pd_decode_commit_total",
+            "outcome" => outcome.to_owned())
+        .increment(1);
+    }
+
     // Request metrics
     pub fn record_request(route: &str) {
         counter!("vllm_router_requests_total",
