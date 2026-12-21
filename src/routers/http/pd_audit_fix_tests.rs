@@ -270,8 +270,8 @@ async fn decode_409_with_tokens_is_returned_with_its_body_once() {
 
 /// `VLLM_ROUTER_*` of the static-PD wrapper
 /// (pd-fixed-minimal-20261221/static/vllm-router-jwmc23-dfresh-3n.sh, value
-/// for value; it unsets MOONCAKE_CONCURRENT, PREFIX_TTL_SECS and
-/// FAILURE_THRESHOLD) plus the admin key verl sets.
+/// for value; it unsets PREFIX_TTL_SECS and FAILURE_THRESHOLD) plus the
+/// admin key verl sets.
 const WRAPPER_ENV: [(&str, &str); 13] = [
     ("VLLM_ROUTER_MOONCAKE_DECODE_AFTER_PREFILL", "1"),
     ("VLLM_ROUTER_DECODE_PREFIX_AWARE", "1"),
@@ -296,18 +296,16 @@ async fn layout_c_wrapper_env_starts_this_build_with_the_same_settings() {
         .map(|(name, value)| EnvGuard::set(name, value))
         .collect();
     for name in [
-        "VLLM_ROUTER_MOONCAKE_CONCURRENT",
         "VLLM_ROUTER_DECODE_PREFIX_TTL_SECS",
         "VLLM_ROUTER_DECODE_FAILURE_THRESHOLD",
-        "VLLM_ROUTER_PD_MEMBERSHIP",
     ] {
         std::env::remove_var(name);
     }
     let (a, c) = (fake_engine("A").await, fake_engine("C").await);
     let (b, bd) = token_decode("B").await;
     // VllmPDRouter::new reads the process environment (D after P, breaker,
-    // 409 policy, refused switches); the harness rebuilds the prefix table and
-    // tuning from the same values.
+    // 409 policy); the harness rebuilds the prefix table and tuning from the
+    // same values.
     let router = build_router_env(
         &[&a],
         &[&b, &c],
