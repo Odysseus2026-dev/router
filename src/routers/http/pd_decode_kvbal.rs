@@ -24,22 +24,29 @@
 //! ```text
 //! mean(e)   = (S(e) + q) / n(e)                   e's rank mean after placing on e
 //! pool      = (sum_pool S + q) / sum_pool n       the pool's rank mean after placing
-//! rank(r)   = max(0, kv(r) + q - mean(e)) / pool  r's excess over its lockstep group
+//! ref(e)    = max over e's ranks of kv            rank_ref "max" (default)
+//!           | mean(e)                             rank_ref "mean"
+//! rank(r)   = max(0, kv(r) + q - ref(e)) / pool   r against its lockstep group
 //! engine(e) = max(0, mean(e) - pool) / pool       e's excess over the pool
 //! cost(r)   = base(r) * (1 + alpha * rank(r) + beta * engine(e))
 //! ```
 //!
-//! Both excesses are normalized by the pool mean, so one request placed on an
-//! idle engine (all its KV on one rank, but little of it) is not treated as
-//! a badly imbalanced group, and the terms are scale-free.
+//! With `max` the rank term is how much the leg raises the engine's busiest
+//! rank -- the lockstep step-time increase if a rank's attention time is
+//! linear in its KV; a leg that fills a rank below the busiest one costs
+//! nothing extra, so ranks equalize upward and a prefix rank that is not the
+//! engine's busiest keeps its session. `mean` charges any excess over the
+//! group mean (closer to the literal (kv / mean - 1)+ form). Both terms are
+//! normalized by the pool mean, so one request placed on an idle engine is
+//! not treated as a badly imbalanced group, and the factor is scale-free.
 //!
 //! `base` is the D choice's own cost: the prefix-aware Dynamo cost (prompt
 //! blocks minus the credited local prefix) when it applies, else the
 //! projected leg count (committed legs + 1). The factor is >= 1 and only
-//! penalizes ranks above their engine's mean and engines above the pool's
-//! mean, so a rank holding the session's prefix keeps it unless it is clearly
-//! heavier than its siblings (prefix affinity), and the heaviest rank of a
-//! lockstep group is avoided first.
+//! penalizes a leg that pushes its rank above the engine's reference and an
+//! engine above the pool's mean, so a rank holding the session's prefix keeps
+//! it unless it is clearly heavier than its siblings (prefix affinity), and
+//! the busiest rank of a lockstep group is avoided first.
 //!
 //! Hard guard: a rank whose committed KV + q exceeds the per-rank capacity
 //! (`capacity_tokens`, else the D prefix capacity) is never chosen while one
@@ -60,21 +67,44 @@ pub const ALPHA_ENV: &str = "VLLM_ROUTER_KV_BALANCE_ALPHA";
 pub const BETA_ENV: &str = "VLLM_ROUTER_KV_BALANCE_ENGINE_BETA";
 pub const OUTPUT_TOKENS_ENV: &str = "VLLM_ROUTER_KV_BALANCE_OUTPUT_TOKENS";
 pub const CAPACITY_TOKENS_ENV: &str = "VLLM_ROUTER_KV_BALANCE_CAPACITY_TOKENS";
+pub const RANK_REF_ENV: &str = "VLLM_ROUTER_KV_BALANCE_RANK_REF";
 
 /// Runtime keys (`/admin/pd_params`), in this order.
-pub const KEYS: [&str; 5] = [
+pub const KEYS: [&str; 6] = [
     "kv_balance",
     "kv_balance_alpha",
     "kv_balance_engine_beta",
     "kv_balance_output_tokens",
     "kv_balance_capacity_tokens",
+    "kv_balance_rank_ref",
 ];
 pub const WEIGHT_RANGE: (f64, f64) = (0.0, 64.0);
 pub const OUTPUT_TOKENS_RANGE: (u64, u64) = (0, 1_048_576);
 pub const CAPACITY_TOKENS_RANGE: (u64, u64) = (1, 1 << 40);
 
-pub const DEFAULT_ALPHA: f64 = 1.0;
-pub const DEFAULT_BETA: f64 = 1.0;
+pub const DEFAULT_ALPHA: f64 = 0.5;
+pub const DEFAULT_BETA: f64 = 0.0;
+
+/// What a rank's KV is compared with inside its engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RankRef {
+    /// The engine's busiest rank: only a leg that raises the lockstep
+    /// group's maximum is charged, by how much it raises it.
+    Max,
+    /// The engine's rank mean after placing the leg.
+    Mean,
+}
+
+impl RankRef {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "max" => Some(Self::Max),
+            "mean" => Some(Self::Mean),
+            _ => None,
+        }
+    }
+}
 
 /// The KV balance values (part of the runtime PD tuning).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -94,6 +124,9 @@ pub struct KvBalanceParams {
     /// (`VLLM_ROUTER_DECODE_PREFIX_CAPACITY_TOKENS`), none = no guard.
     #[serde(rename = "kv_balance_capacity_tokens")]
     pub capacity_tokens: Option<u64>,
+    /// The rank term's reference inside the engine.
+    #[serde(rename = "kv_balance_rank_ref")]
+    pub rank_ref: RankRef,
 }
 
 impl Default for KvBalanceParams {
@@ -104,6 +137,7 @@ impl Default for KvBalanceParams {
             beta: DEFAULT_BETA,
             output_tokens: 0,
             capacity_tokens: None,
+            rank_ref: RankRef::Max,
         }
     }
 }
@@ -142,6 +176,11 @@ impl KvBalanceParams {
             "kv_balance_capacity_tokens" => integer_in(value, CAPACITY_TOKENS_RANGE)
                 .map(|v| self.capacity_tokens = Some(v))
                 .map_err(|e| format!("{e} or null (= the D prefix capacity)")),
+            "kv_balance_rank_ref" => value
+                .as_str()
+                .and_then(RankRef::parse)
+                .map(|v| self.rank_ref = v)
+                .ok_or_else(|| "expected \"max\" or \"mean\"".into()),
             _ => return None,
         })
     }
@@ -169,6 +208,9 @@ impl KvBalanceParams {
             };
             body.insert("kv_balance".into(), json!(on));
         }
+        if let Some(raw) = get(RANK_REF_ENV) {
+            body.insert("kv_balance_rank_ref".into(), json!(raw));
+        }
         for (name, key) in [
             (ALPHA_ENV, "kv_balance_alpha"),
             (BETA_ENV, "kv_balance_engine_beta"),
@@ -192,6 +234,7 @@ impl KvBalanceParams {
             "kv_balance_engine_beta": [WEIGHT_RANGE.0, WEIGHT_RANGE.1],
             "kv_balance_output_tokens": [OUTPUT_TOKENS_RANGE.0, OUTPUT_TOKENS_RANGE.1],
             "kv_balance_capacity_tokens": [CAPACITY_TOKENS_RANGE.0, CAPACITY_TOKENS_RANGE.1],
+            "kv_balance_rank_ref": ["max", "mean"],
         })
     }
 
@@ -206,6 +249,10 @@ impl KvBalanceParams {
         set(
             "kv_balance_capacity_tokens",
             self.capacity_tokens.map_or(-1.0, |c| c as f64),
+        );
+        set(
+            "kv_balance_rank_ref_max",
+            f64::from(u8::from(self.rank_ref == RankRef::Max)),
         );
     }
 }
@@ -222,6 +269,7 @@ pub struct KvBalanceRequest {
     pub request_tokens: u64,
     /// Per-rank capacity in tokens; `None` = no guard.
     pub capacity_tokens: Option<u64>,
+    pub rank_ref: RankRef,
 }
 
 impl KvBalanceRequest {
@@ -242,6 +290,7 @@ impl KvBalanceRequest {
                 .saturating_mul(block_size.max(1))
                 .saturating_add(params.output_tokens),
             capacity_tokens: params.capacity_tokens.or(default_capacity_tokens),
+            rank_ref: params.rank_ref,
         })
     }
 
@@ -347,9 +396,13 @@ pub(super) fn balance(
         let engine = &engines[endpoint.http_url.as_str()];
         let kv = request.committed(loads, endpoint);
         let engine_mean = (engine.sum as f64 + q) / engine.ranks.len().max(1) as f64;
+        let reference = match request.rank_ref {
+            RankRef::Max => engine.ranks.iter().map(|(_, kv)| *kv).max().unwrap_or(0) as f64,
+            RankRef::Mean => engine_mean,
+        };
         let (rank_term, engine_term) = if pool_mean > 0.0 {
             (
-                (kv as f64 + q - engine_mean).max(0.0) / pool_mean,
+                (kv as f64 + q - reference).max(0.0) / pool_mean,
                 (engine_mean - pool_mean).max(0.0) / pool_mean,
             )
         } else {
@@ -597,6 +650,27 @@ mod tests {
         let b = balance(&request(0.0, 0.0, 20, Some(64_000)), &l, &c, &base);
         assert_eq!(b.pick(true, first), None);
         assert_eq!(b.pick(false, first), Some((0, Outcome::AllFull)));
+    }
+
+    #[test]
+    fn max_reference_charges_only_a_raise_of_the_busiest_rank() {
+        let l = loads(&[
+            (ep(0, 0), 3000, 1),
+            (ep(0, 1), 2000, 1),
+            (ep(0, 2), 1000, 1),
+        ]);
+        let c = [ep(0, 0), ep(0, 1), ep(0, 2)];
+        let base = [2.0; 3];
+        let mut r = request(1.0, 0.0, 500, None);
+        assert_eq!(r.rank_ref, RankRef::Max);
+        let b = balance(&r, &l, &c, &base);
+        // 2000 + 500 and 1000 + 500 stay below the busiest rank (3000)
+        assert_eq!(b.costs[1..], [2.0, 2.0]);
+        assert!(b.costs[0] > 2.0);
+        // mean: 2000 + 500 is above the group mean (6500 / 3) and is charged
+        r.rank_ref = RankRef::Mean;
+        let b = balance(&r, &l, &c, &base);
+        assert!(b.costs[1] > 2.0 && b.costs[2] == 2.0, "{:?}", b.costs);
     }
 
     #[test]
