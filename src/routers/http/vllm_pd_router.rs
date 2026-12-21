@@ -168,6 +168,29 @@ impl DecodeBreaker {
     }
 }
 
+/// [STATIC-MIN] Switches of fork features this build does not carry (runtime
+/// P/D membership, jwmc2; concurrent Mooncake dispatch, jwmc1), each with the
+/// values that mean "off".
+const REMOVED_SWITCHES: [(&str, &[&str]); 2] = [
+    ("VLLM_ROUTER_PD_MEMBERSHIP", &["", "0", "false"]),
+    ("VLLM_ROUTER_MOONCAKE_CONCURRENT", &["", "0", "false"]),
+];
+
+/// Refuse a launch that turns on a feature this build does not carry, instead
+/// of running silently without it.
+fn refuse_removed_switches(env: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    for (name, off) in REMOVED_SWITCHES {
+        if let Some(value) = env(name) {
+            if !off.contains(&value.trim()) {
+                return Err(format!(
+                    "{name}={value:?}: not supported by this build (static P/D pools only); unset it"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parse `VLLM_ROUTER_MOONCAKE_DECODE_AFTER_PREFILL`: unset/""/1/true = on,
 /// 0/false = off; anything else is a startup error. It only takes effect with
 /// Mooncake and sequential dispatch.
@@ -3125,6 +3148,7 @@ impl VllmPDRouter {
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
+        refuse_removed_switches(|name| std::env::var(name).ok())?;
         let mooncake_decode_after_prefill = mooncake_decode_after_prefill_from_env(
             std::env::var(MOONCAKE_DECODE_AFTER_PREFILL_ENV)
                 .ok()
@@ -3987,6 +4011,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn switches_of_removed_features_are_refused_unless_off() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(refuse_removed_switches(env(&[])).is_ok());
+        assert!(refuse_removed_switches(env(&[
+            ("VLLM_ROUTER_PD_MEMBERSHIP", "0"),
+            ("VLLM_ROUTER_MOONCAKE_CONCURRENT", ""),
+            ("VLLM_ROUTER_PD_409_WITH_TOKENS", "return"),
+        ]))
+        .is_ok());
+        for (name, on) in [
+            ("VLLM_ROUTER_PD_MEMBERSHIP", "1"),
+            ("VLLM_ROUTER_MOONCAKE_CONCURRENT", "true"),
+        ] {
+            let pairs: &'static [(&'static str, &'static str)] = Box::leak(Box::new([(name, on)]));
+            let error = refuse_removed_switches(env(pairs)).unwrap_err();
+            assert!(error.starts_with(name), "{error}");
+        }
+    }
 
     #[test]
     fn mooncake_decode_after_prefill_env_defaults_on_and_is_strict() {
