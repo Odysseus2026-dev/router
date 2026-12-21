@@ -3920,6 +3920,22 @@ impl WorkerManagement for VllmPDRouter {
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "pd_dafterp_tests.rs"]
+mod dafterp_tests;
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "pd_pleg_retry_tests.rs"]
+mod pleg_retry_tests;
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "pd_audit_fix_tests.rs"]
+mod audit_fix_tests;
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "pd_dfresh_tests.rs"]
+mod dfresh_tests;
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {
     async fn finalize_decode_response(
         response: reqwest::Response,

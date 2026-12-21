@@ -1,0 +1,266 @@
+//! Audit fixes S11 (2026-12-07): regression tests against fake Mooncake
+//! engines and the real router (the `dafterp_tests` harness, static pools).
+//!
+//! * S11-F3: `VLLM_ROUTER_DECODE_FAILURE_COOLDOWN_SECS` > 0 keeps a D engine
+//!   whose leg failed on its connection out of the deferred D choice for that
+//!   long (default 0 = off), so an unreachable D does not attract the legs.
+//! * S11-F4: the deferred admission's provisional D pick does not advance the
+//!   kv_aware tie cursor, so the committed D rotates over every tied rank.
+//! * S11-F5: a failed request's log line names the D actually used, not the
+//!   provisional admission pick.
+//! * Static pools pass a D leg's 409 through with its body, once: verl's
+//!   aborted answer carrying the tokens generated so far
+//!   (`verl_pd_generated_tokens`) reaches its client, nothing is re-run.
+
+use super::dafterp_tests::{
+    build_router, fake_engine, send, set_decode_healthy, while_prefill_runs, FakeEngine,
+};
+use super::pleg_retry_tests::{raw_engine, OnPost};
+use super::*;
+use crate::policies::ConsistentHashPolicy;
+use axum::{extract::State, routing::post};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// These tests set process environment and a thread-scoped log subscriber:
+/// each holds this lock so they never overlap one another (each test restores
+/// what it set).
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct EnvGuard(&'static str);
+
+impl EnvGuard {
+    fn set(name: &'static str, value: &str) -> Self {
+        std::env::set_var(name, value);
+        Self(name)
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var(self.0);
+    }
+}
+
+async fn kv_router(prefill: &[&Arc<FakeEngine>], decode: &[&Arc<FakeEngine>]) -> Arc<VllmPDRouter> {
+    build_router(
+        prefill,
+        decode,
+        Arc::new(ConsistentHashPolicy::new()),
+        Arc::new(crate::policies::KvAwarePolicy::default()),
+        true,
+    )
+    .await
+    .unwrap()
+}
+
+/// A D engine that answers /health but closes every leg's connection without
+/// a response (an unreachable D, as the router sees it).
+async fn dead_decode(name: &str) -> Arc<FakeEngine> {
+    let (url, _) = raw_engine(OnPost::DropFirst(usize::MAX)).await;
+    Arc::new(FakeEngine {
+        name: name.to_string(),
+        url,
+        ..Default::default()
+    })
+}
+
+fn d_ranks(engine: &Arc<FakeEngine>) -> HashSet<Option<usize>> {
+    engine
+        .legs
+        .lock()
+        .iter()
+        .filter(|leg| leg.role == "D")
+        .map(|leg| leg.dp_rank)
+        .collect()
+}
+
+// ---------------------------------------------------------------- S11-F4
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s11_f4_deferred_decode_rotation_reaches_every_tied_rank() {
+    let _serial = serial();
+    let (a, b, c) = (
+        fake_engine("A").await,
+        fake_engine("B").await,
+        fake_engine("C").await,
+    );
+    let router = kv_router(&[&a], &[&b, &c]).await;
+    // Sequential requests: every D choice is a tie over the 8 idle D ranks.
+    for turn in 0..16 {
+        let (status, body) =
+            send(&router, &format!("turn {turn}"), Some(&format!("s{turn}"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let used = d_ranks(&b).len() + d_ranks(&c).len();
+    assert_eq!(
+        used,
+        8,
+        "16 tied D choices must rotate over all 8 D ranks (B {:?}, C {:?})",
+        d_ranks(&b),
+        d_ranks(&c)
+    );
+}
+
+// ---------------------------------------------------------------- S11-F5
+
+#[derive(Clone, Default)]
+struct Captured(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn s11_f5_failed_request_log_names_the_decode_actually_used() {
+    let _serial = serial();
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // Other test threads (no subscriber) may have cached "never" for the
+    // router's callsites: recompute with this thread's subscriber registered.
+    tracing::callsite::rebuild_interest_cache();
+    let (a, b) = (fake_engine("A").await, fake_engine("B").await);
+    let z_engine = dead_decode("Z").await;
+    let z = z_engine.url.clone();
+    let router = kv_router(&[&a], &[&b, &z_engine]).await;
+    // Hold A's P leg; while it runs B goes down, so the D chosen after P is
+    // the unreachable Z (whichever D the admission picked provisionally).
+    let (status, _) = while_prefill_runs(&router, &a, Some("s"), || {
+        set_decode_healthy(&router, &b, false)
+    })
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let log = String::from_utf8_lossy(&captured.0.lock()).into_owned();
+    let line = log
+        .lines()
+        .find(|l| l.contains("Transparent proxy request failed"))
+        .unwrap_or_else(|| panic!("no failure line in {log}"));
+    assert!(
+        line.contains(&format!("decode={z}")),
+        "the failure line must name the D actually used ({z}): {line}"
+    );
+}
+
+// ---------------------------------------------------------------- S11-F3
+
+async fn dead_decode_failures(router: &VllmPDRouter, n: usize) -> usize {
+    let mut failed = 0;
+    for turn in 0..n {
+        let (status, _) = send(router, &format!("turn {turn}"), Some(&format!("s{turn}"))).await;
+        if status != StatusCode::OK {
+            failed += 1;
+        }
+    }
+    failed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s11_f3_failure_cooldown_steers_legs_off_an_unreachable_decode() {
+    let _serial = serial();
+    // Off (default): today's behaviour, the dead D keeps getting tied legs.
+    std::env::remove_var("VLLM_ROUTER_DECODE_FAILURE_COOLDOWN_SECS");
+    let (a, b) = (fake_engine("A").await, fake_engine("B").await);
+    let off = kv_router(&[&a], &[&b, &dead_decode("Z1").await]).await;
+    let failed_off = dead_decode_failures(&off, 8).await;
+    assert!(
+        failed_off >= 2,
+        "off: the dead D still takes legs ({failed_off} of 8 failed)"
+    );
+    // On: after its first connection failure the dead D is skipped.
+    let _env = EnvGuard::set("VLLM_ROUTER_DECODE_FAILURE_COOLDOWN_SECS", "60");
+    let (c, d) = (fake_engine("C").await, fake_engine("D").await);
+    let on = kv_router(&[&c], &[&d, &dead_decode("Z2").await]).await;
+    let failed_on = dead_decode_failures(&on, 8).await;
+    assert!(
+        failed_on <= 1,
+        "on: at most the first leg may hit the dead D ({failed_on} of 8 failed)"
+    );
+    assert!(on.pd_router.pd_load.snapshot().is_empty());
+}
+
+// ------------------------------------------- D-leg 409 pass-through
+
+#[derive(Default)]
+struct TokenD {
+    legs: AtomicUsize,
+    /// Answer this many D legs with a 409 that carries generated tokens.
+    partial_409: AtomicUsize,
+}
+
+async fn token_d_leg(
+    State(d): State<Arc<TokenD>>,
+    axum::Json(_body): axum::Json<Value>,
+) -> Response {
+    d.legs.fetch_add(1, Ordering::SeqCst);
+    if d.partial_409
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"verl_pd_aborted": "cGFydGlhbA==", "verl_pd_generated_tokens": 3})),
+        )
+            .into_response();
+    }
+    axum::Json(json!({"choices": [{"text": "full", "index": 0}]})).into_response()
+}
+
+/// A D engine (its bootstrap from a stock fake engine) whose legs answer per
+/// `TokenD`.
+async fn token_decode(name: &str) -> (Arc<FakeEngine>, Arc<TokenD>) {
+    let base = fake_engine(name).await;
+    let state = Arc::new(TokenD::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new()
+        .route("/health", axum::routing::get(|| async { "ok" }))
+        .route("/v1/completions", post(token_d_leg))
+        .with_state(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let engine = Arc::new(FakeEngine {
+        name: name.to_string(),
+        url,
+        boot_port: base.boot_port,
+        ..Default::default()
+    });
+    (engine, state)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decode_409_with_tokens_is_returned_with_its_body_once() {
+    let a = fake_engine("A").await;
+    let (b, bd) = token_decode("B").await;
+    let router = kv_router(&[&a], &[&b]).await;
+    bd.partial_409.store(1, Ordering::SeqCst);
+    let (status, body) = send(&router, "r1", Some("s1")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("verl_pd_generated_tokens"), "{body}");
+    assert_eq!(bd.legs.load(Ordering::SeqCst), 1, "no re-run of a D 409");
+    // The next request is served normally.
+    let (status, body) = send(&router, "r2", Some("s1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
+}
