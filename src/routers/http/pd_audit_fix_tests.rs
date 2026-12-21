@@ -333,7 +333,11 @@ async fn layout_c_wrapper_env_starts_this_build_with_the_same_settings() {
     assert_eq!(
         got["params"],
         json!({"prefix_aware": true, "overlap_score_credit": 1.0, "long_mode": "off",
-               "long_ctx_tokens": 120000, "long_engines": 3, "long_frac": 0.3})
+               "long_ctx_tokens": 120000, "long_engines": 3, "long_frac": 0.3,
+               // KVBAL (this branch): the KV balance keys at their defaults -- off, the wrapper sets none
+               "kv_balance": false, "kv_balance_alpha": 0.5, "kv_balance_engine_beta": 0.5,
+               "kv_balance_output_tokens": 0, "kv_balance_capacity_tokens": null,
+               "kv_balance_rank_ref": "max"})
     );
     // D after P serves; a D 409 with tokens reaches the client once.
     for turn in 0..4 {
