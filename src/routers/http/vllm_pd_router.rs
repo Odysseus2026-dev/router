@@ -1283,6 +1283,15 @@ impl VllmPDRouter {
             params.long_engines,
             params.long_frac
         );
+        warn!(
+            "Decode KV balance: kv_balance {}, alpha {}, engine_beta {}, output_tokens {}, capacity_tokens {:?} \
+             (unset = the D prefix capacity; runtime: GET/POST /admin/pd_params)",
+            params.kv_balance.enabled,
+            params.kv_balance.alpha,
+            params.kv_balance.beta,
+            params.kv_balance.output_tokens,
+            params.kv_balance.capacity_tokens
+        );
         let admin_key = tuning_env(pd_decode_bucket::ADMIN_API_KEY_ENV)
             .filter(|key| !key.trim().is_empty())
             .or_else(|| ctx.router_config.api_key.clone());
@@ -1454,6 +1463,16 @@ impl VllmPDRouter {
             (Some(tuning), Some(tokens)) => tokens.len().div_ceil(tuning.block_size()) as u64,
             _ => 0,
         };
+        // [KVBAL] The KV balance inputs of this choice; `None` while off.
+        let balance = match (&self.pd_tuning, &params) {
+            (Some(tuning), Some(params)) => super::pd_decode_kvbal::KvBalanceRequest::new(
+                &params.kv_balance,
+                tuning.block_size() as u64,
+                request_blocks,
+                tuning.capacity_tokens(),
+            ),
+            _ => None,
+        };
         for (candidates, outcome) in [(live, None), (fallback, Some("fallback_provisional"))] {
             if candidates.is_empty() {
                 continue;
@@ -1494,7 +1513,7 @@ impl VllmPDRouter {
                             prefix.as_ref().map(|(_, _, scores)| scores),
                             request_blocks,
                             long.as_ref(),
-                            None,
+                            balance.as_ref(),
                         )
                     },
                 )
