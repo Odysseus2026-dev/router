@@ -13,6 +13,7 @@ mod pd_decode_kvbal;
 mod pd_decode_kvbal_sim;
 mod pd_decode_prefix;
 mod pd_kv_state;
+mod pd_prefill_admit;
 mod pd_program_adapter;
 pub mod pd_router;
 pub mod pd_types;

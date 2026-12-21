@@ -120,6 +120,16 @@ pub(super) fn select_pd_pair_binding(
         prefill_policy,
         context,
     )?;
+    // [PADMIT] Over the pending-prefill cap, only this leg overflows to
+    // another P rank; the policy's session pin stays (off = unchanged).
+    let prefill = super::pd_prefill_admit::admit(
+        loads,
+        &prefill_endpoints,
+        &prefill_indices,
+        prefill,
+        context.prefill_admission,
+        prefill_policy.name(),
+    );
     let decode = if bind_decode {
         select_stage(
             loads,
@@ -1728,6 +1738,7 @@ impl PdRouterBase {
             affinity_key: None,
             cache_salt: None,
             route: "/health_generate",
+            prefill_admission: None,
         };
         let (selection, _attempt) =
             match self.select_and_admit(prefill_workers, decode_workers, &context) {
@@ -2257,6 +2268,7 @@ mod tests {
             affinity_key: None,
             cache_salt: None,
             route: "/health_generate",
+            prefill_admission: None,
         };
         let (selection, attempt) = router
             .select_and_admit(&prefill_workers, &decode_workers, &context)
@@ -2285,6 +2297,7 @@ mod tests {
             affinity_key: None,
             cache_salt: None,
             route: "/health_generate",
+            prefill_admission: None,
         };
         assert!(router.select_and_admit(&empty, &empty, &context).is_none());
         assert!(router.pd_load.snapshot().is_empty());
@@ -3049,6 +3062,7 @@ mod admission_tests {
             affinity_key: None,
             cache_salt: None,
             route: "/v1/completions",
+            prefill_admission: None,
         }
     }
 
@@ -3074,6 +3088,7 @@ mod admission_tests {
             affinity_key: Some(affinity_key(session)),
             cache_salt: None,
             route: "/v1/completions",
+            prefill_admission: None,
         }
     }
 
@@ -3863,6 +3878,7 @@ mod admission_tests {
                 affinity_key: None,
                 cache_salt: None,
                 route: "/v1/completions",
+                prefill_admission: None,
             }
         }
 

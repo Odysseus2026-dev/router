@@ -363,3 +363,74 @@ async fn layout_c_wrapper_env_starts_this_build_with_the_same_settings() {
     );
     assert!(router.pd_router.pd_load.snapshot().is_empty());
 }
+
+// ---------------------------------------------------------------- PADMIT
+
+/// One `token_ids` request of `n` tokens in session `session`, end to end.
+async fn send_tokens(router: &VllmPDRouter, n: usize, session: &str) -> StatusCode {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", session.parse().unwrap());
+    router
+        .route_transparent(
+            Some(&headers),
+            "/v1/completions",
+            &Method::POST,
+            json!({"model": "m", "token_ids": vec![1; n], "max_tokens": 2}),
+        )
+        .await
+        .status()
+}
+
+/// [PADMIT] Static Mooncake pools, sticky_least_loaded P, kv_aware D after P:
+/// with `VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS=1000`, while the session's
+/// 900-token P leg is still running a 200-token leg of the same session goes
+/// to another P rank; the next leg returns to the pinned rank; every pending
+/// token is released when the requests finish. Unset: the pinned rank always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn padmit_overflows_a_leg_while_the_pinned_prefill_runs() {
+    let _serial = serial();
+    for cap in [None, Some("1000")] {
+        let _env = cap.map(|cap| EnvGuard::set("VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS", cap));
+        let (a, b) = (fake_engine("A").await, fake_engine("B").await);
+        let router = build_router(
+            &[&a],
+            &[&b],
+            Arc::new(crate::policies::StickyLeastLoadedPolicy::new()),
+            Arc::new(crate::policies::KvAwarePolicy::default()),
+            true,
+        )
+        .await
+        .unwrap();
+        *a.hold_role.lock() = "P";
+        a.hold.store(1, Ordering::SeqCst);
+        let entered = a.entered.notified();
+        let first = tokio::spawn({
+            let router = router.clone();
+            async move { send_tokens(&router, 900, "s").await }
+        });
+        entered.await;
+        assert_eq!(send_tokens(&router, 200, "s").await, StatusCode::OK);
+        a.release.notify_one();
+        assert_eq!(first.await.unwrap(), StatusCode::OK);
+        assert_eq!(send_tokens(&router, 200, "s").await, StatusCode::OK);
+        let ranks: Vec<Option<usize>> = a
+            .legs
+            .lock()
+            .iter()
+            .filter(|leg| leg.role == "P")
+            .map(|leg| leg.dp_rank)
+            .collect();
+        assert_eq!(ranks.len(), 3);
+        let pinned = ranks[0];
+        assert_eq!(ranks[2], pinned, "the session pin was not rewritten");
+        if cap.is_some() {
+            assert_ne!(
+                ranks[1], pinned,
+                "900 + 200 > 1000: the second leg overflows"
+            );
+        } else {
+            assert_eq!(ranks[1], pinned, "off: the pinned rank");
+        }
+        assert!(router.pd_router.pd_load.snapshot().is_empty());
+    }
+}

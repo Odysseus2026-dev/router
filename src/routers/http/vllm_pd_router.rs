@@ -5,6 +5,7 @@ use super::logprobs_merge;
 use super::pd_cached_tokens;
 use super::pd_decode_bucket::{self, LongRequest, PdTuning, PdTuningParams};
 use super::pd_decode_prefix::{self, DecodePrefixConfig, DecodePrefixTable};
+use super::pd_prefill_admit;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{error_chain, PDRouterError, PdAttempt, PdEndpoint, PdRequestContext};
@@ -270,6 +271,8 @@ pub struct VllmPDRouter {
     fresh_client: reqwest::Client,
     /// [S11-F3] `VLLM_ROUTER_DECODE_FAILURE_COOLDOWN_SECS`; `None` = off.
     decode_breaker: Option<DecodeBreaker>,
+    /// [PADMIT] `VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS`; `None` = off.
+    prefill_max_pending_tokens: Option<u64>,
 }
 
 /// Transfer ID prefix used by MoRI-IO to correlate prefill and decode legs.
@@ -1636,6 +1639,20 @@ impl VllmPDRouter {
                 })
         });
         let affinity_key = Self::extract_affinity_key(decode_policy.as_ref(), headers, request);
+        // [PADMIT] Only an admission with P candidates (not the D commit).
+        let prefill_admission = self
+            .prefill_max_pending_tokens
+            .filter(|_| !prefill_workers.is_empty())
+            .and_then(|cap| {
+                let leg = pd_prefill_admit::leg_tokens(request, router_prompts.map(|p| &p[..]));
+                if leg.is_none() {
+                    RouterMetrics::record_pd_prefill_admission("unknown_tokens");
+                }
+                Some(pd_prefill_admit::PrefillAdmission {
+                    max_pending_tokens: cap,
+                    leg_tokens: leg?,
+                })
+            });
         let context = PdRequestContext {
             prefill_inputs: prefill_inputs.as_ref(),
             model_id,
@@ -1646,6 +1663,7 @@ impl VllmPDRouter {
             affinity_key,
             cache_salt,
             route: path,
+            prefill_admission,
         };
         // Existing deployments configure a common connector. Discovery parses
         // registrations with that connector; no new pair compatibility is
@@ -3208,6 +3226,20 @@ impl VllmPDRouter {
                 cool_down.as_secs_f64()
             );
         }
+        let prefill_max_pending_tokens = pd_prefill_admit::cap_from_env(
+            std::env::var(pd_prefill_admit::PREFILL_MAX_PENDING_TOKENS_ENV)
+                .ok()
+                .as_deref(),
+        )?;
+        if let Some(cap) = prefill_max_pending_tokens {
+            warn!(
+                "Prefill admission on ({}={cap}): a P leg whose chosen P rank has more pending prefill \
+                 tokens (prompt tokens of legs whose P has not returned) than the cap goes to the \
+                 admissible P rank with the least; the session pin is kept (prefill policy {})",
+                pd_prefill_admit::PREFILL_MAX_PENDING_TOKENS_ENV,
+                ctx.policy_registry.get_prefill_policy().name()
+            );
+        }
         let (decode_prefix, pd_tuning) = Self::decode_tuning(
             DecodePrefixConfig::from_env_with_switch(|name| std::env::var(name).ok())?,
             |name| std::env::var(name).ok(),
@@ -3288,6 +3320,7 @@ impl VllmPDRouter {
                     threshold,
                     state: parking_lot::Mutex::new(HashMap::new()),
                 }),
+                prefill_max_pending_tokens,
             })
         } else {
             // Direct URL mode (same as PdRouterBase)
@@ -3417,6 +3450,7 @@ impl VllmPDRouter {
                     threshold,
                     state: parking_lot::Mutex::new(HashMap::new()),
                 }),
+                prefill_max_pending_tokens,
             })
         }
     }
@@ -5491,6 +5525,91 @@ mod tests {
                     2
                 );
             }
+        }
+    }
+
+    /// [PADMIT] The router builds the admission from the switch and the
+    /// request's `token_ids`: over the cap only this leg overflows (the SLL
+    /// pin stays), a request without `token_ids` is not checked, and off
+    /// keeps every leg on the pinned P.
+    #[tokio::test]
+    async fn prefill_admission_overflows_one_leg_and_keeps_the_session_pin() {
+        use crate::policies::StickyLeastLoadedPolicy;
+        for cap in [None, Some(1000)] {
+            let ctx = Arc::new(
+                crate::server::AppContext::new(
+                    crate::config::RouterConfig::default(),
+                    reqwest::Client::new(),
+                    64,
+                    None,
+                    vec![],
+                )
+                .unwrap(),
+            );
+            let prefill_policy = Arc::new(StickyLeastLoadedPolicy::new());
+            ctx.policy_registry
+                .set_prefill_policy(prefill_policy.clone());
+            ctx.policy_registry
+                .set_decode_policy(Arc::new(StickyLeastLoadedPolicy::new()));
+            let mut router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+            router.prefill_max_pending_tokens = cap;
+            let prefill: Vec<Arc<dyn Worker>> = (0..2)
+                .map(|rank| {
+                    Arc::new(DPAwareWorker::new(
+                        "http://prefill".into(),
+                        rank,
+                        2,
+                        WorkerType::Prefill {
+                            bootstrap_port: None,
+                        },
+                    )) as Arc<dyn Worker>
+                })
+                .collect();
+            let decode = [
+                Arc::new(BasicWorker::new("http://decode".into(), WorkerType::Decode))
+                    as Arc<dyn Worker>,
+            ];
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", "s".parse().unwrap());
+            let admit = |tokens: Option<usize>| {
+                let request = match tokens {
+                    Some(n) => json!({"model": "m", "token_ids": vec![1; n]}),
+                    None => json!({"model": "m", "prompt": "x"}),
+                };
+                let router = &router;
+                let decode = &decode;
+                let prefill = &prefill;
+                let headers = &headers;
+                async move {
+                    let (selection, attempt) = router
+                        .admit_pair(
+                            prefill,
+                            decode,
+                            &request,
+                            "/v1/completions",
+                            Some(headers),
+                            true,
+                        )
+                        .await
+                        .unwrap();
+                    (selection.prefill.worker_index, attempt)
+                }
+            };
+            let (pinned, first) = admit(Some(900)).await;
+            let (second, second_attempt) = admit(Some(200)).await;
+            let (untracked, third_attempt) = admit(None).await;
+            assert_eq!(untracked, pinned, "no token_ids: not admission-checked");
+            if cap.is_some() {
+                assert_ne!(second, pinned, "900 + 200 > 1000: this leg overflows");
+            } else {
+                assert_eq!(second, pinned, "off: the policy's choice");
+            }
+            assert_eq!(prefill_policy.active_session_count(), 1);
+            drop((first, second_attempt, third_attempt));
+            let (back, last) = admit(Some(200)).await;
+            assert_eq!(back, pinned, "the session pin was not rewritten");
+            drop(last);
+            assert!(router.pd_router.pd_load.snapshot().is_empty());
         }
     }
 

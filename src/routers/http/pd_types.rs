@@ -164,6 +164,9 @@ pub struct PdRequestContext<'a> {
     /// Request cache salt scoping the binding digest.
     pub cache_salt: Option<&'a str>,
     pub route: &'a str,
+    /// [PADMIT] Cap on the chosen P rank's pending prefill tokens and this
+    /// leg's tokens (`VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS`); `None` = off.
+    pub prefill_admission: Option<super::pd_prefill_admit::PrefillAdmission>,
 }
 
 #[derive(Debug, Clone)]

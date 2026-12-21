@@ -212,6 +212,7 @@ fn context() -> PdRequestContext<'static> {
         affinity_key: None,
         cache_salt: None,
         route: "/v1/completions",
+        prefill_admission: None,
     }
 }
 

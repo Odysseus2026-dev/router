@@ -598,6 +598,15 @@ impl RouterMetrics {
         .increment(1);
     }
 
+    /// [PADMIT] Prefill admission over the pending-prefill cap: `overflow`
+    /// (this leg went to another P rank) / `all_over_cap` (kept the policy's
+    /// choice) / `unknown_tokens` (no prompt length: not admission-checked).
+    pub fn record_pd_prefill_admission(outcome: &str) {
+        counter!("vllm_router_pd_prefill_admission_total",
+            "outcome" => outcome.to_owned())
+        .increment(1);
+    }
+
     // Request metrics
     pub fn record_request(route: &str) {
         counter!("vllm_router_requests_total",
