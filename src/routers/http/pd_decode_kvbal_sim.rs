@@ -697,8 +697,13 @@ fn kvbal_sim_report() {
         }
         return;
     }
-    // weight sweep, balance only, first trace
-    let trace = &traces[0];
+    // weight sweep, balance only: the first trace, or the last one with
+    // KVBAL_SIM_SWEEP_TRACE=last
+    let trace = if std::env::var("KVBAL_SIM_SWEEP_TRACE").is_ok_and(|v| v == "last") {
+        traces.last().unwrap()
+    } else {
+        &traces[0]
+    };
     out += &format!(
         "\nweight sweep (balance only, prefix-aware, {}):\n{TABLE_HEAD}\n",
         trace.name
@@ -711,6 +716,9 @@ fn kvbal_sim_report() {
         (RankRef::Max, 2.0, 0.0),
         (RankRef::Max, 4.0, 0.0),
         (RankRef::Max, 1.0, 1.0),
+        (RankRef::Max, 0.5, 0.5),
+        (RankRef::Max, 0.5, 1.0),
+        (RankRef::Max, 1.0, 0.5),
         (RankRef::Mean, 0.25, 0.0),
         (RankRef::Mean, 0.5, 0.0),
         (RankRef::Mean, 1.0, 0.0),
