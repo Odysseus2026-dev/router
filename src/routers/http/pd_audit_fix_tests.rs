@@ -13,7 +13,8 @@
 //!   (`verl_pd_generated_tokens`) reaches its client, nothing is re-run.
 
 use super::dafterp_tests::{
-    build_router, fake_engine, send, set_decode_healthy, while_prefill_runs, FakeEngine,
+    build_router, build_router_env, fake_engine, send, set_decode_healthy, while_prefill_runs,
+    FakeEngine,
 };
 use super::pleg_retry_tests::{raw_engine, OnPost};
 use super::*;
@@ -262,5 +263,101 @@ async fn decode_409_with_tokens_is_returned_with_its_body_once() {
     // The next request is served normally.
     let (status, body) = send(&router, "r2", Some("s1")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
+}
+
+// ------------------------------- the layout-C / 18n wrapper's environment
+
+/// `VLLM_ROUTER_*` of the static-PD wrapper
+/// (pd-fixed-minimal-20261221/static/vllm-router-jwmc23-dfresh-3n.sh, value
+/// for value; it unsets MOONCAKE_CONCURRENT, PREFIX_TTL_SECS and
+/// FAILURE_THRESHOLD) plus the admin key verl sets.
+const WRAPPER_ENV: [(&str, &str); 13] = [
+    ("VLLM_ROUTER_MOONCAKE_DECODE_AFTER_PREFILL", "1"),
+    ("VLLM_ROUTER_DECODE_PREFIX_AWARE", "1"),
+    ("VLLM_ROUTER_DECODE_PREFIX_BLOCK_SIZE", "64"),
+    ("VLLM_ROUTER_DECODE_OVERLAP_SCORE_CREDIT", "1.0"),
+    ("VLLM_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT", "0.0"),
+    ("VLLM_ROUTER_DECODE_PREFIX_CAPACITY_TOKENS", "4941595"),
+    ("VLLM_ROUTER_DECODE_LONG_MODE", "off"),
+    ("VLLM_ROUTER_DECODE_LONG_CTX_TOKENS", "120000"),
+    ("VLLM_ROUTER_DECODE_LONG_ENGINES", "3"),
+    ("VLLM_ROUTER_DECODE_LONG_FRAC", "0.3"),
+    ("VLLM_ROUTER_PD_409_WITH_TOKENS", "return"),
+    ("VLLM_ROUTER_DECODE_FAILURE_COOLDOWN_SECS", "30"),
+    ("VLLM_ROUTER_ADMIN_API_KEY", "t3st-admin"),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn layout_c_wrapper_env_starts_this_build_with_the_same_settings() {
+    let _serial = serial();
+    let _env: Vec<EnvGuard> = WRAPPER_ENV
+        .iter()
+        .map(|(name, value)| EnvGuard::set(name, value))
+        .collect();
+    for name in [
+        "VLLM_ROUTER_MOONCAKE_CONCURRENT",
+        "VLLM_ROUTER_DECODE_PREFIX_TTL_SECS",
+        "VLLM_ROUTER_DECODE_FAILURE_THRESHOLD",
+        "VLLM_ROUTER_PD_MEMBERSHIP",
+    ] {
+        std::env::remove_var(name);
+    }
+    let (a, c) = (fake_engine("A").await, fake_engine("C").await);
+    let (b, bd) = token_decode("B").await;
+    // VllmPDRouter::new reads the process environment (D after P, breaker,
+    // 409 policy, refused switches); the harness rebuilds the prefix table and
+    // tuning from the same values.
+    let router = build_router_env(
+        &[&a],
+        &[&b, &c],
+        Arc::new(ConsistentHashPolicy::new()),
+        Arc::new(crate::policies::KvAwarePolicy::default()),
+        true,
+        &WRAPPER_ENV,
+    )
+    .await
+    .expect("the wrapper environment starts this build");
+    let breaker = router.decode_breaker.as_ref().expect("S11-F3 on");
+    assert_eq!(
+        (breaker.cool_down, breaker.threshold),
+        (std::time::Duration::from_secs(30), 1)
+    );
+    let table = router.decode_prefix.clone().expect("prefix-aware D on");
+    assert_eq!(table.config().block_size, 64);
+    assert_eq!(table.config().capacity_blocks, Some(4941595 / 64));
+    let params = router.pd_params(Some("t3st-admin"));
+    assert_eq!(params.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(params.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let got: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        got["params"],
+        json!({"prefix_aware": true, "overlap_score_credit": 1.0, "long_mode": "off",
+               "long_ctx_tokens": 120000, "long_engines": 3, "long_frac": 0.3})
+    );
+    // D after P serves; a D 409 with tokens reaches the client once.
+    for turn in 0..4 {
+        let (status, body) = send(&router, &format!("t{turn}"), Some("s")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let before = bd.legs.load(Ordering::SeqCst);
+    bd.partial_409.store(1, Ordering::SeqCst);
+    let mut conflict = false;
+    for turn in 0..8 {
+        let (status, body) = send(&router, &format!("r{turn}"), Some("s2")).await;
+        if status == StatusCode::CONFLICT {
+            assert!(body.contains("verl_pd_generated_tokens"), "{body}");
+            conflict = true;
+            break;
+        }
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert!(
+        conflict,
+        "no D leg reached B ({} legs)",
+        bd.legs.load(Ordering::SeqCst) - before
+    );
     assert!(router.pd_router.pd_load.snapshot().is_empty());
 }

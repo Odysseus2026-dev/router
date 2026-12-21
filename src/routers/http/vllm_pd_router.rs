@@ -75,6 +75,35 @@ struct ConcurrentDispatch {
 pub const MOONCAKE_DECODE_AFTER_PREFILL_ENV: &str = "VLLM_ROUTER_MOONCAKE_DECODE_AFTER_PREFILL";
 /// [jwmc2.2] Decode address in the P leg's X-Request-Id while D is not chosen.
 const DEFERRED_DECODE_ADDR: &str = "deferred";
+/// [S11-F1] A D leg's 409 whose body reports generated tokens
+/// (`verl_pd_generated_tokens` > 0: verl's aborted answer of a D leg that
+/// already decoded) is counted and logged, and goes to the client unchanged,
+/// which resumes from its tokens. `retry` | `return` (strict, as before): static
+/// pools never re-run a request, so both values return it (the re-run of
+/// `retry` belonged to the removed runtime-membership 409 retry).
+pub const PD_409_WITH_TOKENS_ENV: &str = "VLLM_ROUTER_PD_409_WITH_TOKENS";
+/// [S11-F1] The 409 body field carrying the number of tokens already generated.
+pub const PD_409_GENERATED_TOKENS_KEY: &str = "verl_pd_generated_tokens";
+
+/// Parse `VLLM_ROUTER_PD_409_WITH_TOKENS`: true = `return`.
+fn pd_409_with_tokens_return_from_env(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("") | Some("retry") => Ok(false),
+        Some("return") => Ok(true),
+        Some(other) => Err(format!(
+            "{PD_409_WITH_TOKENS_ENV}={other:?}: expected retry or return"
+        )),
+    }
+}
+
+/// [S11-F1] Tokens a 409 body says were already generated (0: none / not said).
+fn conflict_generated_tokens(body: &[u8]) -> u64 {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|json| json.get(PD_409_GENERATED_TOKENS_KEY)?.as_u64())
+        .unwrap_or(0)
+}
+
 /// [S11-F3] Cool-down (seconds) of a D engine whose legs failed on their
 /// connection `VLLM_ROUTER_DECODE_FAILURE_THRESHOLD` times in a row (refused,
 /// reset, closed before any response; never a timeout or an HTTP status): the
@@ -2109,6 +2138,18 @@ impl VllmPDRouter {
                 })? {
                 ResponseBody::Buffered(bytes) => {
                     attempt.finish_decode();
+                    // [S11-F1] count a 409 that carries generated tokens; it
+                    // goes to the client unchanged (static pools never re-run)
+                    if status == StatusCode::CONFLICT {
+                        let generated = conflict_generated_tokens(&bytes);
+                        if generated > 0 {
+                            RouterMetrics::record_pd_error("conflict_with_tokens_returned");
+                            warn!(
+                                "P/D leg answered 409 after generating {generated} token(s); returned to the \
+                                 client (it resumes from them)"
+                            );
+                        }
+                    }
                     finalize_decode_body(
                         status,
                         headers,
@@ -3154,6 +3195,11 @@ impl VllmPDRouter {
                 .ok()
                 .as_deref(),
         )?;
+        if pd_409_with_tokens_return_from_env(
+            std::env::var(PD_409_WITH_TOKENS_ENV).ok().as_deref(),
+        )? {
+            warn!("{PD_409_WITH_TOKENS_ENV}=return: a 409 carrying generated tokens is returned, not re-run");
+        }
         let decode_breaker = decode_breaker_from_env(
             std::env::var(DECODE_FAILURE_COOLDOWN_ENV).ok().as_deref(),
             std::env::var(DECODE_FAILURE_THRESHOLD_ENV).ok().as_deref(),
