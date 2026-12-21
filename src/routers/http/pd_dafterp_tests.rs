@@ -826,7 +826,10 @@ async fn pd_params_need_the_admin_key_and_refuse_bad_values_whole() {
     assert_eq!(
         got["params"],
         json!({"prefix_aware": true, "overlap_score_credit": 1.0, "long_mode": "off",
-               "long_ctx_tokens": 120000, "long_engines": 3, "long_frac": 0.3})
+               "long_ctx_tokens": 120000, "long_engines": 3, "long_frac": 0.3,
+               "kv_balance": false, "kv_balance_alpha": 0.5, "kv_balance_engine_beta": 0.0,
+               "kv_balance_output_tokens": 0, "kv_balance_capacity_tokens": null,
+               "kv_balance_rank_ref": "max"})
     );
     // refused whole: one bad key, unknown key, non-JSON, wrong type
     for bad in [
@@ -836,6 +839,9 @@ async fn pd_params_need_the_admin_key_and_refuse_bad_values_whole() {
         r#"{"long_engines": 0}"#,
         r#"{"long_frac": 1.5}"#,
         r#"{"prefix_aware": "false"}"#,
+        r#"{"kv_balance": 1}"#,
+        r#"{"kv_balance": true, "kv_balance_alpha": 65}"#,
+        r#"{"kv_balance_capacity_tokens": 0}"#,
         r#"not json"#,
         r#"[]"#,
     ] {
@@ -1005,4 +1011,74 @@ async fn runtime_prefix_switch_and_credit_change_the_decode_choice() {
     grow(5, 4).await;
     let legs = d_legs(&[&b, &c]);
     assert!(legs.iter().all(|leg| leg == &legs[0]), "{legs:?}");
+}
+
+// ---- [KVBAL] KV balance of the Decode choice after P ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_balance_keeps_new_legs_off_the_kv_heavy_rank_and_switches_at_runtime() {
+    let (a, b) = (fake_engine("A").await, fake_engine("B").await);
+    // least committed legs as the base cost (prefix-aware off), balance on
+    let router = tuned_router(
+        &[&a],
+        &[&b],
+        &[
+            ("VLLM_ROUTER_ADMIN_API_KEY", ADMIN_KEY),
+            ("VLLM_ROUTER_DECODE_PREFIX_AWARE", "0"),
+            ("VLLM_ROUTER_KV_BALANCE", "1"),
+            ("VLLM_ROUTER_KV_BALANCE_ENGINE_BETA", "0"),
+        ],
+    )
+    .await;
+    // One held leg per rank of B: a 5000-token one first, then 300-token ones.
+    *b.hold_role.lock() = "D";
+    b.hold.store(DP, Ordering::SeqCst);
+    let mut held = Vec::new();
+    for i in 0..DP as u64 {
+        let entered = b.entered.notified();
+        let tokens = prompt(if i == 0 { 5000 } else { 300 }, i);
+        held.push(tokio::spawn({
+            let router = router.clone();
+            async move { send_tokens(&router, &tokens, &format!("h{i}")).await }
+        }));
+        entered.await;
+    }
+    let legs = d_legs(&[&b]);
+    let heavy = legs[0].1;
+    let ranks: HashSet<Option<usize>> = legs.iter().map(|(_, rank)| *rank).collect();
+    assert_eq!(ranks.len(), DP, "one held leg per rank: {legs:?}");
+    // Every rank has one leg (a tie for kv_aware); the balance never picks the
+    // rank holding 79 blocks against 5 elsewhere.
+    clear_legs(&[&b]);
+    for i in 0..DP as u64 {
+        let (status, _) = send_tokens(&router, &prompt(300, 10 + i), &format!("on{i}")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let on: Vec<Option<usize>> = d_legs(&[&b]).into_iter().map(|(_, r)| r).collect();
+    assert_eq!(on.len(), DP);
+    assert!(!on.contains(&heavy), "heavy rank {heavy:?} picked: {on:?}");
+    // Off at runtime: kv_aware's rotating tie visits every rank once.
+    let (status, body) = post_params(&router, Some(ADMIN_KEY), r#"{"kv_balance": false}"#).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    clear_legs(&[&b]);
+    for i in 0..DP as u64 {
+        let (status, _) = send_tokens(&router, &prompt(300, 20 + i), &format!("off{i}")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let off: HashSet<Option<usize>> = d_legs(&[&b]).into_iter().map(|(_, r)| r).collect();
+    assert_eq!(off.len(), DP, "{off:?}");
+    let releaser = tokio::spawn({
+        let b = b.clone();
+        async move {
+            loop {
+                b.release.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    });
+    for request in held {
+        assert_eq!(request.await.unwrap().0, StatusCode::OK);
+    }
+    releaser.abort();
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
 }
