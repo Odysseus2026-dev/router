@@ -203,6 +203,19 @@ pub(super) async fn build_router_env(
             .find(|(n, _)| *n == name)
             .map(|(_, v)| v.to_string())
     };
+    // [SGLBAL] the P affinity switches from `tuning_env` (process env stays unset)
+    let cap = lookup("VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS")
+        .map(|cap| super::pd_prefill_admit::cap_from_env(Some(&cap)))
+        .transpose()?
+        .flatten()
+        .or(router.prefill_max_pending_tokens);
+    if let Some(config) = VllmPDRouter::prefill_affinity(
+        lookup,
+        cap,
+        ctx.policy_registry.get_prefill_policy().name(),
+    )? {
+        router.prefill_affinity = Some(config);
+    }
     (router.decode_prefix, router.pd_tuning) = VllmPDRouter::decode_tuning(
         DecodePrefixConfig::from_env_with_switch(lookup).unwrap(),
         lookup,

@@ -453,28 +453,32 @@ fn p_legs(engine: &Arc<FakeEngine>) -> usize {
 /// engine, that engine is rejected (1900 >= 1500), so the next leg goes to the
 /// other engine and the session is rebound there: the leg after it stays on
 /// the new engine (sglang `session_rebound`). Off: every leg on the pinned P.
-/// Every pending token is released at the end.
+/// Every pending token is released at the end. The switches come through the
+/// harness's tuning environment, never the process environment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sglbal_rejected_owner_moves_and_rebinds_the_session() {
     let _serial = serial();
     for on in [false, true] {
-        let _env = on.then(|| {
-            (
-                EnvGuard::set("VLLM_ROUTER_PREFILL_AFFINITY_MODE", "prefer"),
-                EnvGuard::set("VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS", "1500"),
-            )
-        });
+        let env: &[(&str, &str)] = if on {
+            &[
+                ("VLLM_ROUTER_PREFILL_AFFINITY_MODE", "prefer"),
+                ("VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS", "1500"),
+            ]
+        } else {
+            &[]
+        };
         let (a1, a2, b) = (
             fake_engine("A1").await,
             fake_engine("A2").await,
             fake_engine("B").await,
         );
-        let router = build_router(
+        let router = build_router_env(
             &[&a1, &a2],
             &[&b],
             Arc::new(crate::policies::StickyLeastLoadedPolicy::new()),
             Arc::new(crate::policies::KvAwarePolicy::default()),
             true,
+            env,
         )
         .await
         .unwrap();
@@ -516,31 +520,31 @@ async fn sglbal_rejected_owner_moves_and_rebinds_the_session() {
 async fn sglbal_bad_switch_or_policy_refuses_the_router() {
     let _serial = serial();
     let (a, b) = (fake_engine("A").await, fake_engine("B").await);
-    {
-        let _env = EnvGuard::set("VLLM_ROUTER_PREFILL_AFFINITY_MODE", "balanced");
-        let _gap = EnvGuard::set("VLLM_ROUTER_PREFILL_AFFINITY_LOAD_GAP", "1k");
-        let error = build_router(
-            &[&a],
-            &[&b],
-            Arc::new(crate::policies::StickyLeastLoadedPolicy::new()),
-            Arc::new(crate::policies::KvAwarePolicy::default()),
-            true,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(
-            error.contains("VLLM_ROUTER_PREFILL_AFFINITY_LOAD_GAP"),
-            "{error}"
-        );
-    }
-    let _env = EnvGuard::set("VLLM_ROUTER_PREFILL_AFFINITY_MODE", "prefer");
-    let error = build_router(
+    let error = build_router_env(
+        &[&a],
+        &[&b],
+        Arc::new(crate::policies::StickyLeastLoadedPolicy::new()),
+        Arc::new(crate::policies::KvAwarePolicy::default()),
+        true,
+        &[
+            ("VLLM_ROUTER_PREFILL_AFFINITY_MODE", "balanced"),
+            ("VLLM_ROUTER_PREFILL_AFFINITY_LOAD_GAP", "1k"),
+        ],
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        error.contains("VLLM_ROUTER_PREFILL_AFFINITY_LOAD_GAP"),
+        "{error}"
+    );
+    let error = build_router_env(
         &[&a],
         &[&b],
         Arc::new(ConsistentHashPolicy::new()),
         Arc::new(crate::policies::KvAwarePolicy::default()),
         true,
+        &[("VLLM_ROUTER_PREFILL_AFFINITY_MODE", "prefer")],
     )
     .await
     .err()

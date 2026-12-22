@@ -1244,6 +1244,41 @@ impl VllmPDRouter {
         }
     }
 
+    /// [SGLBAL] The sglang P affinity from its switches (`lookup` = the
+    /// environment): `None` = off. It runs on sticky_least_loaded's session
+    /// table, so any other P policy refuses the router.
+    fn prefill_affinity(
+        lookup: impl Fn(&str) -> Option<String>,
+        max_pending_prefill_tokens: Option<u64>,
+        prefill_policy: &str,
+    ) -> Result<Option<pd_prefill_affinity::AffinityConfig>, String> {
+        let Some(config) =
+            pd_prefill_affinity::AffinityConfig::from_env(lookup, max_pending_prefill_tokens)?
+        else {
+            return Ok(None);
+        };
+        if prefill_policy != "sticky_least_loaded" {
+            return Err(format!(
+                "{}: the sglang P affinity runs on sticky_least_loaded's session table; prefill policy is {prefill_policy}",
+                pd_prefill_affinity::MODE_ENV,
+            ));
+        }
+        warn!(
+            "Prefill affinity on ({}): sglang session affinity of the P choice: {:?}, scope {:?} (factor {}, gap {}, \
+             DP rank {:?}, no admissible unit -> {:?}, max pending prefill tokens per unit {:?}); \
+             replaces the PADMIT per-rank overflow",
+            pd_prefill_affinity::MODE_ENV,
+            config.mode,
+            config.scope,
+            config.load_factor,
+            config.load_gap(),
+            config.dp_rank,
+            config.no_admissible,
+            config.max_pending_prefill_tokens
+        );
+        Ok(Some(config))
+    }
+
     /// [jwmc2.2] The decode prefix table, when the D choice is made after P
     /// (Mooncake sequential) by kv_aware without session affinity. Its
     /// records of a session are dropped on every `/finish_session`.
@@ -3253,32 +3288,11 @@ impl VllmPDRouter {
                 ctx.policy_registry.get_prefill_policy().name()
             );
         }
-        let prefill_affinity = pd_prefill_affinity::AffinityConfig::from_env(
+        let prefill_affinity = Self::prefill_affinity(
             |name| std::env::var(name).ok(),
             prefill_max_pending_tokens,
+            ctx.policy_registry.get_prefill_policy().name(),
         )?;
-        if let Some(config) = &prefill_affinity {
-            let policy = ctx.policy_registry.get_prefill_policy();
-            if policy.name() != "sticky_least_loaded" {
-                return Err(format!(
-                    "{}: the sglang P affinity runs on sticky_least_loaded's session table; prefill policy is {}",
-                    pd_prefill_affinity::MODE_ENV,
-                    policy.name()
-                ));
-            }
-            warn!(
-                "Prefill affinity on ({}): sglang session affinity of the P choice: {:?} (factor {}, gap {}, \
-                 DP rank {:?}, no admissible engine -> {:?}, max pending prefill tokens per engine {:?}); \
-                 replaces the PADMIT per-rank overflow",
-                pd_prefill_affinity::MODE_ENV,
-                config.mode,
-                config.load_factor,
-                config.load_gap(),
-                config.dp_rank,
-                config.no_admissible,
-                config.max_pending_prefill_tokens
-            );
-        }
         let (decode_prefix, pd_tuning) = Self::decode_tuning(
             DecodePrefixConfig::from_env_with_switch(|name| std::env::var(name).ok())?,
             |name| std::env::var(name).ok(),
