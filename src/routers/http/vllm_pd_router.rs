@@ -331,6 +331,37 @@ fn discovery_is_ready(prefill_count: usize, decode_count: usize) -> bool {
 const PD_BUFFERED_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
+/// [RSS 12-22] How much of a non-streaming Decode body the router buffers.
+/// A successful body is only ever rewritten when it is at most
+/// `MAX_JSON_REWRITE_BYTES` on a cached-token / logprobs path
+/// (`finalize_decode_body`); every other successful body went back unchanged
+/// after being held whole in router memory (verl's `/inference/v1/generate`
+/// answers carry the R3 rows: tens of MB each), so it is relayed as it
+/// arrives. Error bodies keep the full limit (the S11-F1 409 token count).
+fn decode_body_buffer_limit(status: StatusCode, path: &str, needs_logprobs: bool) -> usize {
+    if !status.is_success() {
+        PD_BUFFERED_BODY_LIMIT_BYTES
+    } else if pd_cached_tokens::is_supported_path(path) || needs_logprobs {
+        MAX_JSON_REWRITE_BYTES
+    } else {
+        0
+    }
+}
+
+/// [RSS 12-22] The request fields the Decode response handling reads
+/// (`handle_decode_response`: stream, logprobs, echo), without the prompt, so
+/// the request JSON (32 bytes per prompt token as a `Value`) is not held for
+/// the whole Decode leg.
+fn decode_response_view(request: &Value) -> Value {
+    let mut view = serde_json::Map::new();
+    for key in ["stream", "logprobs", "echo"] {
+        if let Some(value) = request.get(key) {
+            view.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(view)
+}
+
 /// Prefill control metadata must fit in the buffer; Decode may stream the rest.
 async fn read_prefill_body(response: reqwest::Response, url: &str) -> Result<Bytes, PDRouterError> {
     match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES)
@@ -2194,7 +2225,8 @@ impl VllmPDRouter {
         } else {
             let status = decode_response.status();
             let headers = decode_response.headers().clone();
-            match read_response_body(decode_response, PD_BUFFERED_BODY_LIMIT_BYTES)
+            let limit = decode_body_buffer_limit(status, path, needs_logprobs);
+            match read_response_body(decode_response, limit)
                 .await
                 .map_err(|error| {
                     format!("Failed to read response body from {decode_base_url}: {error}")
@@ -2530,6 +2562,8 @@ impl VllmPDRouter {
                 &prefill_request,
             )
             .await;
+        // [RSS 12-22] the P leg was sent (and resent at most once): free its JSON
+        drop(prefill_request);
         let finished_prefill = self
             .finish_prefill_response(prefill_response, &prefill_base_url, &attempt)
             .await
@@ -2650,7 +2684,10 @@ impl VllmPDRouter {
         debug!("✅ vLLM Stage 1 completed, starting Stage 2 - Decode");
 
         // Stage 2: Prepare decode request with kv_transfer_params
-        let mut decode_request = original_request.clone();
+        // [RSS 12-22] the D leg takes the original JSON (no copy); the
+        // response handling keeps only the fields it reads
+        let response_view = decode_response_view(&original_request);
+        let mut decode_request = original_request;
         if self.epd.is_some() {
             // D receives the prompt layout and KV, not P's EC reservations.
             if let Some(obj) = decode_request.as_object_mut() {
@@ -2721,8 +2758,11 @@ impl VllmPDRouter {
             dp_utils::add_dp_rank_header(decode_request_builder, decode_dp_rank);
 
         attempt.begin_decode();
+        // [RSS 12-22] serialized into the leg's body: free the JSON before D runs
+        let decode_request_builder = decode_request_builder.json(&decode_request);
+        drop(decode_request);
         let decode_response = match otel_http::send_client_request(
-            decode_request_builder.json(&decode_request),
+            decode_request_builder,
             headers,
             ClientRequestOptions {
                 method: "POST",
@@ -2771,7 +2811,7 @@ impl VllmPDRouter {
                 decode_http: &decode_base_url,
                 decode_base_url: &decode_base_url,
                 start_time,
-                request: &original_request,
+                request: &response_view,
             },
             &attempt,
         )
@@ -4152,6 +4192,105 @@ mod tests {
             assert!(!mooncake_decode_after_prefill_from_env(off).unwrap());
         }
         assert!(mooncake_decode_after_prefill_from_env(Some("yes")).is_err());
+    }
+
+    /// [RSS 12-22] A successful D body is buffered only where it may be
+    /// rewritten; error bodies keep the full limit (409 token count).
+    #[test]
+    fn decode_body_buffer_limit_buffers_only_rewritable_or_error_bodies() {
+        let ok = StatusCode::OK;
+        assert_eq!(decode_body_buffer_limit(ok, "/inference/v1/generate", false), 0);
+        assert_eq!(decode_body_buffer_limit(ok, "/generate", false), 0);
+        assert_eq!(
+            decode_body_buffer_limit(ok, "/inference/v1/generate", true),
+            MAX_JSON_REWRITE_BYTES
+        );
+        for path in ["/v1/completions", "/v1/chat/completions", "/v1/responses"] {
+            assert_eq!(decode_body_buffer_limit(ok, path, false), MAX_JSON_REWRITE_BYTES);
+        }
+        for status in [StatusCode::CONFLICT, StatusCode::SERVICE_UNAVAILABLE] {
+            assert_eq!(
+                decode_body_buffer_limit(status, "/inference/v1/generate", false),
+                PD_BUFFERED_BODY_LIMIT_BYTES
+            );
+        }
+    }
+
+    /// [RSS 12-22] The view keeps exactly the fields `handle_decode_response`
+    /// reads (absent stays absent: `logprobs: null` still counts as present).
+    #[test]
+    fn decode_response_view_keeps_only_response_flags() {
+        let request = json!({
+            "token_ids": (0..100_000).collect::<Vec<u32>>(),
+            "sampling_params": {"max_tokens": 8, "logprobs": 1},
+            "stream": false,
+            "verl": {"session_id": "s"},
+        });
+        assert_eq!(decode_response_view(&request), json!({"stream": false}));
+        let request = json!({"prompt": "x", "stream": true, "logprobs": null, "echo": true});
+        assert_eq!(
+            decode_response_view(&request),
+            json!({"stream": true, "logprobs": null, "echo": true})
+        );
+        assert_eq!(decode_response_view(&json!({"token_ids": [1]})), json!({}));
+    }
+
+    /// [RSS 12-22] verl's generate answer (> 8 MiB, R3 rows) is relayed as it
+    /// arrives: `read_response_body` returns before the body is complete
+    /// (the stream here never ends), while a rewritable or 409 body of the
+    /// same size is still collected whole.
+    #[tokio::test]
+    async fn successful_generate_decode_body_is_relayed_not_buffered() {
+        const SIZE: usize = MAX_JSON_REWRITE_BYTES + 1;
+        let url = spawn_test_server(axum::Router::new().fallback(
+            |headers: HeaderMap| async move {
+                let status = headers
+                    .get("x-status")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u16>().ok())
+                    .unwrap_or(200);
+                let pending = headers.contains_key("x-pending");
+                let first = Bytes::from(vec![b'A'; if pending { 1024 } else { SIZE }]);
+                let body = futures_util::stream::once(async move {
+                    Ok::<_, std::io::Error>(first)
+                })
+                .chain(futures_util::stream::pending().take(usize::from(pending)));
+                Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_LENGTH, SIZE)
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            },
+        ))
+        .await;
+        let client = reqwest::Client::new();
+        // the generate path: relayed at once although the body never completes
+        let response = client.get(&url).header("x-pending", "1").send().await.unwrap();
+        let limit = decode_body_buffer_limit(response.status(), "/inference/v1/generate", false);
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_response_body(response, limit),
+        )
+        .await
+        .expect("a successful generate body must not be buffered")
+        .unwrap();
+        assert!(matches!(body, ResponseBody::Passthrough(_)));
+        // a 409 of the same size is still read whole (S11-F1 token count)
+        let response = client.get(&url).header("x-status", "409").send().await.unwrap();
+        let limit = decode_body_buffer_limit(response.status(), "/inference/v1/generate", false);
+        let ResponseBody::Buffered(bytes) = read_response_body(response, limit).await.unwrap() else {
+            panic!("a 409 body within the limit must be buffered");
+        };
+        assert_eq!(bytes.len(), SIZE);
+        // a relayed body arrives byte for byte
+        let response = client.get(&url).send().await.unwrap();
+        let limit = decode_body_buffer_limit(response.status(), "/inference/v1/generate", false);
+        let ResponseBody::Passthrough(body) = read_response_body(response, limit).await.unwrap() else {
+            panic!("a successful generate body must be relayed");
+        };
+        let relayed = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(relayed.len(), SIZE);
+        assert!(relayed.iter().all(|byte| *byte == b'A'));
     }
 
     #[tokio::test]
