@@ -198,6 +198,7 @@ mod tests {
             cache_salt: None,
             route: "/v1/completions",
             prefill_admission: admission,
+            prefill_affinity: None,
         }
     }
 

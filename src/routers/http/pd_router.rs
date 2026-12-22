@@ -111,25 +111,45 @@ pub(super) fn select_pd_pair_binding(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let prefill = select_stage(
-        loads,
-        Stage::Prefill,
-        prefill_workers,
-        &prefill_endpoints,
-        &prefill_indices,
-        prefill_policy,
-        context,
-    )?;
-    // [PADMIT] Over the pending-prefill cap, only this leg overflows to
-    // another P rank; the policy's session pin stays (off = unchanged).
-    let prefill = super::pd_prefill_admit::admit(
-        loads,
-        &prefill_endpoints,
-        &prefill_indices,
-        prefill,
-        context.prefill_admission,
-        prefill_policy.name(),
+    // [SGLBAL] sglang's session affinity picks P on sticky_least_loaded's
+    // session table (off: `prefill_affinity` is None, the old path below).
+    let affinity = context.prefill_affinity.zip(
+        prefill_policy
+            .as_any()
+            .downcast_ref::<crate::policies::StickyLeastLoadedPolicy>(),
     );
+    let prefill = if let Some((input, sll)) = affinity {
+        super::pd_prefill_affinity::select(
+            loads,
+            prefill_workers,
+            &prefill_endpoints,
+            &prefill_indices,
+            sll,
+            context,
+            input,
+            &mut rand::rng(),
+        )?
+    } else {
+        let prefill = select_stage(
+            loads,
+            Stage::Prefill,
+            prefill_workers,
+            &prefill_endpoints,
+            &prefill_indices,
+            prefill_policy,
+            context,
+        )?;
+        // [PADMIT] Over the pending-prefill cap, only this leg overflows to
+        // another P rank; the policy's session pin stays (off = unchanged).
+        super::pd_prefill_admit::admit(
+            loads,
+            &prefill_endpoints,
+            &prefill_indices,
+            prefill,
+            context.prefill_admission,
+            prefill_policy.name(),
+        )
+    };
     let decode = if bind_decode {
         select_stage(
             loads,
@@ -1739,6 +1759,7 @@ impl PdRouterBase {
             cache_salt: None,
             route: "/health_generate",
             prefill_admission: None,
+            prefill_affinity: None,
         };
         let (selection, _attempt) =
             match self.select_and_admit(prefill_workers, decode_workers, &context) {
@@ -2269,6 +2290,7 @@ mod tests {
             cache_salt: None,
             route: "/health_generate",
             prefill_admission: None,
+            prefill_affinity: None,
         };
         let (selection, attempt) = router
             .select_and_admit(&prefill_workers, &decode_workers, &context)
@@ -2298,6 +2320,7 @@ mod tests {
             cache_salt: None,
             route: "/health_generate",
             prefill_admission: None,
+            prefill_affinity: None,
         };
         assert!(router.select_and_admit(&empty, &empty, &context).is_none());
         assert!(router.pd_load.snapshot().is_empty());
@@ -3063,6 +3086,7 @@ mod admission_tests {
             cache_salt: None,
             route: "/v1/completions",
             prefill_admission: None,
+            prefill_affinity: None,
         }
     }
 
@@ -3089,6 +3113,7 @@ mod admission_tests {
             cache_salt: None,
             route: "/v1/completions",
             prefill_admission: None,
+            prefill_affinity: None,
         }
     }
 
@@ -3879,6 +3904,7 @@ mod admission_tests {
                 cache_salt: None,
                 route: "/v1/completions",
                 prefill_admission: None,
+                prefill_affinity: None,
             }
         }
 

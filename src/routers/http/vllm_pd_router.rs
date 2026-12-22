@@ -6,6 +6,7 @@ use super::pd_cached_tokens;
 use super::pd_decode_bucket::{self, LongRequest, PdTuning, PdTuningParams};
 use super::pd_decode_prefix::{self, DecodePrefixConfig, DecodePrefixTable};
 use super::pd_prefill_admit;
+use super::pd_prefill_affinity;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{error_chain, PDRouterError, PdAttempt, PdEndpoint, PdRequestContext};
@@ -273,6 +274,8 @@ pub struct VllmPDRouter {
     decode_breaker: Option<DecodeBreaker>,
     /// [PADMIT] `VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS`; `None` = off.
     prefill_max_pending_tokens: Option<u64>,
+    /// [SGLBAL] `VLLM_ROUTER_PREFILL_AFFINITY_*`; `None` = off.
+    prefill_affinity: Option<pd_prefill_affinity::AffinityConfig>,
 }
 
 /// Transfer ID prefix used by MoRI-IO to correlate prefill and decode legs.
@@ -1639,10 +1642,19 @@ impl VllmPDRouter {
                 })
         });
         let affinity_key = Self::extract_affinity_key(decode_policy.as_ref(), headers, request);
+        // [SGLBAL] Only an admission with P candidates (not the D commit);
+        // it owns the cap (engine-level admission) while on.
+        let prefill_affinity = self
+            .prefill_affinity
+            .filter(|_| !prefill_workers.is_empty())
+            .map(|config| pd_prefill_affinity::PrefillAffinity {
+                config,
+                leg_tokens: pd_prefill_admit::leg_tokens(request, router_prompts.map(|p| &p[..])),
+            });
         // [PADMIT] Only an admission with P candidates (not the D commit).
         let prefill_admission = self
             .prefill_max_pending_tokens
-            .filter(|_| !prefill_workers.is_empty())
+            .filter(|_| !prefill_workers.is_empty() && prefill_affinity.is_none())
             .and_then(|cap| {
                 let leg = pd_prefill_admit::leg_tokens(request, router_prompts.map(|p| &p[..]));
                 if leg.is_none() {
@@ -1664,6 +1676,7 @@ impl VllmPDRouter {
             cache_salt,
             route: path,
             prefill_admission,
+            prefill_affinity,
         };
         // Existing deployments configure a common connector. Discovery parses
         // registrations with that connector; no new pair compatibility is
@@ -3240,6 +3253,32 @@ impl VllmPDRouter {
                 ctx.policy_registry.get_prefill_policy().name()
             );
         }
+        let prefill_affinity = pd_prefill_affinity::AffinityConfig::from_env(
+            |name| std::env::var(name).ok(),
+            prefill_max_pending_tokens,
+        )?;
+        if let Some(config) = &prefill_affinity {
+            let policy = ctx.policy_registry.get_prefill_policy();
+            if policy.name() != "sticky_least_loaded" {
+                return Err(format!(
+                    "{}: the sglang P affinity runs on sticky_least_loaded's session table; prefill policy is {}",
+                    pd_prefill_affinity::MODE_ENV,
+                    policy.name()
+                ));
+            }
+            warn!(
+                "Prefill affinity on ({}): sglang session affinity of the P choice: {:?} (factor {}, gap {}, \
+                 DP rank {:?}, no admissible engine -> {:?}, max pending prefill tokens per engine {:?}); \
+                 replaces the PADMIT per-rank overflow",
+                pd_prefill_affinity::MODE_ENV,
+                config.mode,
+                config.load_factor,
+                config.load_gap(),
+                config.dp_rank,
+                config.no_admissible,
+                config.max_pending_prefill_tokens
+            );
+        }
         let (decode_prefix, pd_tuning) = Self::decode_tuning(
             DecodePrefixConfig::from_env_with_switch(|name| std::env::var(name).ok())?,
             |name| std::env::var(name).ok(),
@@ -3321,6 +3360,7 @@ impl VllmPDRouter {
                     state: parking_lot::Mutex::new(HashMap::new()),
                 }),
                 prefill_max_pending_tokens,
+                prefill_affinity,
             })
         } else {
             // Direct URL mode (same as PdRouterBase)
@@ -3451,6 +3491,7 @@ impl VllmPDRouter {
                     state: parking_lot::Mutex::new(HashMap::new()),
                 }),
                 prefill_max_pending_tokens,
+                prefill_affinity,
             })
         }
     }

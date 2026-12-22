@@ -434,3 +434,116 @@ async fn padmit_overflows_a_leg_while_the_pinned_prefill_runs() {
         assert!(router.pd_router.pd_load.snapshot().is_empty());
     }
 }
+
+// ---------------------------------------------------------------- SGLBAL
+
+fn p_legs(engine: &Arc<FakeEngine>) -> usize {
+    engine
+        .legs
+        .lock()
+        .iter()
+        .filter(|leg| leg.role == "P")
+        .count()
+}
+
+/// [SGLBAL] Static Mooncake pools of two P engines (DP4 each), sticky_least_loaded
+/// P, kv_aware D after P, `VLLM_ROUTER_PREFILL_AFFINITY_MODE=prefer` with
+/// `VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS=1500`: while the session's
+/// 2000-token leg (1900 uncached past its 100-token first leg) runs on its
+/// engine, that engine is rejected (1900 >= 1500), so the next leg goes to the
+/// other engine and the session is rebound there: the leg after it stays on
+/// the new engine (sglang `session_rebound`). Off: every leg on the pinned P.
+/// Every pending token is released at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sglbal_rejected_owner_moves_and_rebinds_the_session() {
+    let _serial = serial();
+    for on in [false, true] {
+        let _env = on.then(|| {
+            (
+                EnvGuard::set("VLLM_ROUTER_PREFILL_AFFINITY_MODE", "prefer"),
+                EnvGuard::set("VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS", "1500"),
+            )
+        });
+        let (a1, a2, b) = (
+            fake_engine("A1").await,
+            fake_engine("A2").await,
+            fake_engine("B").await,
+        );
+        let router = build_router(
+            &[&a1, &a2],
+            &[&b],
+            Arc::new(crate::policies::StickyLeastLoadedPolicy::new()),
+            Arc::new(crate::policies::KvAwarePolicy::default()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(router.prefill_affinity.is_some(), on);
+        assert_eq!(send_tokens(&router, 100, "s").await, StatusCode::OK);
+        let (owner, other) = if p_legs(&a1) == 1 {
+            (&a1, &a2)
+        } else {
+            (&a2, &a1)
+        };
+        *owner.hold_role.lock() = "P";
+        owner.hold.store(1, Ordering::SeqCst);
+        let entered = owner.entered.notified();
+        let held = tokio::spawn({
+            let router = router.clone();
+            async move { send_tokens(&router, 2000, "s").await }
+        });
+        entered.await;
+        assert_eq!(send_tokens(&router, 2100, "s").await, StatusCode::OK);
+        owner.release.notify_one();
+        assert_eq!(held.await.unwrap(), StatusCode::OK);
+        assert_eq!(send_tokens(&router, 2200, "s").await, StatusCode::OK);
+        if on {
+            assert_eq!(
+                (p_legs(owner), p_legs(other)),
+                (2, 2),
+                "legs 3 and 4 on the new engine"
+            );
+        } else {
+            assert_eq!((p_legs(owner), p_legs(other)), (4, 0), "off: the pinned P");
+        }
+        assert!(router.pd_router.pd_load.snapshot().is_empty());
+    }
+}
+
+/// [SGLBAL] A malformed switch, or the affinity on a P policy without a
+/// session table, refuses to build the router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sglbal_bad_switch_or_policy_refuses_the_router() {
+    let _serial = serial();
+    let (a, b) = (fake_engine("A").await, fake_engine("B").await);
+    {
+        let _env = EnvGuard::set("VLLM_ROUTER_PREFILL_AFFINITY_MODE", "balanced");
+        let _gap = EnvGuard::set("VLLM_ROUTER_PREFILL_AFFINITY_LOAD_GAP", "1k");
+        let error = build_router(
+            &[&a],
+            &[&b],
+            Arc::new(crate::policies::StickyLeastLoadedPolicy::new()),
+            Arc::new(crate::policies::KvAwarePolicy::default()),
+            true,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            error.contains("VLLM_ROUTER_PREFILL_AFFINITY_LOAD_GAP"),
+            "{error}"
+        );
+    }
+    let _env = EnvGuard::set("VLLM_ROUTER_PREFILL_AFFINITY_MODE", "prefer");
+    let error = build_router(
+        &[&a],
+        &[&b],
+        Arc::new(ConsistentHashPolicy::new()),
+        Arc::new(crate::policies::KvAwarePolicy::default()),
+        true,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.contains("sticky_least_loaded"), "{error}");
+}

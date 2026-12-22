@@ -607,6 +607,39 @@ impl RouterMetrics {
         .increment(1);
     }
 
+    /// [SGLBAL] P choice under the sglang session affinity, by outcome:
+    /// `assigned` / `no_session` / `session_primary` / `session_rebound` /
+    /// `balanced_keep` / `balanced_unknown` / `no_admissible_kept` /
+    /// `no_admissible_rejected` / `unknown_tokens` (also counted).
+    pub fn record_pd_prefill_affinity(outcome: &str) {
+        counter!("vllm_router_pd_prefill_affinity_total",
+            "outcome" => outcome.to_owned())
+        .increment(1);
+    }
+
+    /// [SGLBAL] One session moved off its owner P engine: `reason` =
+    /// `balanced` (factor / gap test) or `owner_rejected` (admission), with the
+    /// owner / alternative loads as compared (token sums and the last value).
+    pub fn record_pd_prefill_affinity_move(
+        reason: &str,
+        owner: Option<u64>,
+        alternative: Option<u64>,
+    ) {
+        counter!("vllm_router_pd_prefill_affinity_moves_total",
+            "reason" => reason.to_owned())
+        .increment(1);
+        for (side, load) in [("owner", owner), ("alternative", alternative)] {
+            if let Some(load) = load {
+                counter!("vllm_router_pd_prefill_affinity_move_load_sum",
+                    "reason" => reason.to_owned(), "side" => side)
+                .increment(load);
+                gauge!("vllm_router_pd_prefill_affinity_last_move_load",
+                    "reason" => reason.to_owned(), "side" => side)
+                .set(load as f64);
+            }
+        }
+    }
+
     // Request metrics
     pub fn record_request(route: &str) {
         counter!("vllm_router_requests_total",

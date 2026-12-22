@@ -167,6 +167,9 @@ pub struct PdRequestContext<'a> {
     /// [PADMIT] Cap on the chosen P rank's pending prefill tokens and this
     /// leg's tokens (`VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS`); `None` = off.
     pub prefill_admission: Option<super::pd_prefill_admit::PrefillAdmission>,
+    /// [SGLBAL] sglang session affinity of the P choice
+    /// (`VLLM_ROUTER_PREFILL_AFFINITY_MODE`) and this leg's tokens; `None` = off.
+    pub prefill_affinity: Option<super::pd_prefill_affinity::PrefillAffinity>,
 }
 
 #[derive(Debug, Clone)]
