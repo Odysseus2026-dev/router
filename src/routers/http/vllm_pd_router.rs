@@ -348,6 +348,26 @@ fn decode_body_buffer_limit(status: StatusCode, path: &str, needs_logprobs: bool
     }
 }
 
+/// [RSS 12-22] The fields of a P leg its resend warning names
+/// (`send_prefill_leg`: request_id, kv_transfer_params.transfer_id), absent
+/// ones left out, without the prompt.
+fn prefill_log_view(prefill_request: &Value) -> Value {
+    let mut view = serde_json::Map::new();
+    if let Some(request_id) = prefill_request.get("request_id") {
+        view.insert("request_id".to_string(), request_id.clone());
+    }
+    if let Some(transfer_id) = prefill_request
+        .get("kv_transfer_params")
+        .and_then(|kv| kv.get("transfer_id"))
+    {
+        view.insert(
+            "kv_transfer_params".to_string(),
+            json!({"transfer_id": transfer_id}),
+        );
+    }
+    Value::Object(view)
+}
+
 /// [RSS 12-22] The request fields the Decode response handling reads
 /// (`handle_decode_response`: stream, logprobs, echo), without the prompt, so
 /// the request JSON (32 bytes per prompt token as a `Value`) is not held for
@@ -2528,6 +2548,17 @@ impl VllmPDRouter {
             serde_json::to_string_pretty(&prefill_request).unwrap_or_default()
         );
 
+        // [RSS 12-22] Serialize the P leg once (the bytes `RequestBuilder::json`
+        // sent; a resend reuses them) and free its JSON before P runs; the
+        // resend warning keeps only the two ids it names.
+        let prefill_body = Bytes::from(serde_json::to_vec(&prefill_request).map_err(|error| {
+            PDRouterError::NetworkError {
+                message: format!("Failed to serialize the prefill request: {error}"),
+            }
+        })?);
+        let prefill_ids = prefill_log_view(&prefill_request);
+        drop(prefill_request);
+
         // Start profiling on prefill server
         self.start_profiling(&prefill_base_url).await;
 
@@ -2546,7 +2577,7 @@ impl VllmPDRouter {
 
             // Add X-data-parallel-rank header using shared utilities
             builder = dp_utils::add_dp_rank_header(builder, prefill_dp_rank);
-            builder.json(&prefill_request)
+            builder.body(prefill_body.clone())
         };
 
         let prefill_response = self
@@ -2559,11 +2590,10 @@ impl VllmPDRouter {
                     route: Some(path),
                     request_phase: Some("prefill"),
                 },
-                &prefill_request,
+                &prefill_ids,
             )
             .await;
-        // [RSS 12-22] the P leg was sent (and resent at most once): free its JSON
-        drop(prefill_request);
+        drop(prefill_body);
         let finished_prefill = self
             .finish_prefill_response(prefill_response, &prefill_base_url, &attempt)
             .await
@@ -4131,6 +4161,10 @@ mod audit_fix_tests;
 mod dfresh_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "pd_rss_tests.rs"]
+mod rss_tests;
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {
     async fn finalize_decode_response(
         response: reqwest::Response,
@@ -4233,6 +4267,22 @@ mod tests {
             json!({"stream": true, "logprobs": null, "echo": true})
         );
         assert_eq!(decode_response_view(&json!({"token_ids": [1]})), json!({}));
+    }
+
+    /// [RSS 12-22] The resend warning prints the same ids from the view as
+    /// from the full P leg ("-" when absent).
+    #[test]
+    fn prefill_log_view_keeps_the_resend_ids() {
+        let full = json!({
+            "request_id": "rid",
+            "token_ids": [1, 2, 3],
+            "kv_transfer_params": {"do_remote_decode": true, "transfer_id": "tid"},
+        });
+        assert_eq!(
+            prefill_log_view(&full),
+            json!({"request_id": "rid", "kv_transfer_params": {"transfer_id": "tid"}})
+        );
+        assert_eq!(prefill_log_view(&json!({"token_ids": [1]})), json!({}));
     }
 
     /// [RSS 12-22] verl's generate answer (> 8 MiB, R3 rows) is relayed as it
