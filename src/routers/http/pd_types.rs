@@ -109,6 +109,11 @@ impl PdLoadSample {
                     "vllm_router_pd_active_decode_requests",
                     self.active_decode_requests as f64,
                 );
+                // [KVBAL] committed prompt blocks (x block size = KV tokens)
+                record(
+                    "vllm_router_pd_decode_committed_blocks",
+                    self.decode_blocks as f64,
+                );
             }
         }
     }
@@ -159,6 +164,12 @@ pub struct PdRequestContext<'a> {
     /// Request cache salt scoping the binding digest.
     pub cache_salt: Option<&'a str>,
     pub route: &'a str,
+    /// [PADMIT] Cap on the chosen P rank's pending prefill tokens and this
+    /// leg's tokens (`VLLM_ROUTER_PREFILL_MAX_PENDING_TOKENS`); `None` = off.
+    pub prefill_admission: Option<super::pd_prefill_admit::PrefillAdmission>,
+    /// [SGLBAL] sglang session affinity of the P choice
+    /// (`VLLM_ROUTER_PREFILL_AFFINITY_MODE`) and this leg's tokens; `None` = off.
+    pub prefill_affinity: Option<super::pd_prefill_affinity::PrefillAffinity>,
 }
 
 #[derive(Debug, Clone)]
@@ -505,6 +516,17 @@ impl PdAttempt {
     pub(super) fn attach_prefill_worker(&self, prefill_worker: Arc<dyn Worker>) {
         prefill_worker.increment_load();
         *self.0.prefill_worker.lock() = Some(prefill_worker);
+    }
+
+    /// [S11-F5] URL of the Decode this attempt was dispatched to (or
+    /// committed to); `None` while no D is bound (a deferred attempt before
+    /// its commit).
+    pub(super) fn decode_worker_url(&self) -> Option<String> {
+        self.0
+            .decode_worker
+            .lock()
+            .as_ref()
+            .map(|worker| worker.url().to_string())
     }
 
     pub(super) fn attach_decode_worker(&self, decode_worker: Arc<dyn Worker>) {

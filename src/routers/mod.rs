@@ -53,17 +53,6 @@ pub trait RouterTrait: Send + Sync + Debug + WorkerManagement {
         None
     }
 
-    /// `GET /pd/membership`; `None` (and no route) unless runtime P/D
-    /// membership is on.
-    fn pd_membership(&self) -> Option<serde_json::Value> {
-        None
-    }
-
-    /// `POST /pd/membership`.
-    async fn update_pd_membership(&self, _body: serde_json::Value) -> Response {
-        StatusCode::NOT_FOUND.into_response()
-    }
-
     /// [jwmc2.3] `GET /admin/pd_params` with the request's bearer token; the
     /// router checks its admin key. 404 unless the router has runtime PD
     /// tuning (vLLM PD, Mooncake sequential, D after P, kv_aware D).

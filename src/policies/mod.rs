@@ -39,6 +39,7 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use rendezvous_hash::RendezvousHashPolicy;
 pub use round_robin::RoundRobinPolicy;
+pub(crate) use sticky_least_loaded::SessionBinding;
 pub use sticky_least_loaded::StickyLeastLoadedPolicy;
 
 /// HTTP headers passed to policies for routing decisions
@@ -199,14 +200,6 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     fn init_workers(&self, _workers: &[Arc<dyn Worker>]) {
         // Default: no-op for policies that don't need initialization
     }
-
-    /// Runtime P/D membership: forget per-worker state (session pins, counts)
-    /// of workers that left this policy's pool.
-    fn purge_workers(&self, _worker_urls: &[String]) {}
-
-    /// Runtime P/D membership: rebuild state derived from the pool (a hash
-    /// ring) for the pool's new workers.
-    fn rebuild_pool(&self, _workers: &[Arc<dyn Worker>]) {}
 }
 
 /// Configuration for cache-aware policy

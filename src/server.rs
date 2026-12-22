@@ -30,7 +30,7 @@ use axum::{
 };
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -641,32 +641,6 @@ async fn finish_session(
     Json(json!({ "status": "ok", "session_id": session_id })).into_response()
 }
 
-/// GET /pd/membership (runtime P/D membership on only)
-async fn get_pd_membership(
-    State(state): State<Arc<AppState>>,
-    headers: http::HeaderMap,
-) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
-        return response;
-    }
-    match state.router.pd_membership() {
-        Some(membership) => Json(membership).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-/// POST /pd/membership {"expected_revision", "prefill": [..], "decode": [..]}
-async fn post_pd_membership(
-    State(state): State<Arc<AppState>>,
-    headers: http::HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
-        return response;
-    }
-    state.router.update_pd_membership(body).await
-}
-
 /// [jwmc2.3] The bearer token of `Authorization: Bearer <token>`.
 fn bearer_token(headers: &http::HeaderMap) -> Option<&str> {
     headers
@@ -994,15 +968,6 @@ pub fn build_app_with_wasm_middleware(
         .route("/scheduling/diagnostics", get(scheduling_diagnostics))
         .route("/finish_session", post(finish_session))
         .route("/admin/pd_params", get(get_pd_params).post(post_pd_params));
-    // Registered only when on: otherwise the path keeps its old fallback.
-    let admin_routes = if app_state.router.pd_membership().is_some() {
-        admin_routes.route(
-            "/pd/membership",
-            get(get_pd_membership).post(post_pd_membership),
-        )
-    } else {
-        admin_routes
-    };
 
     // Worker management routes
     let worker_routes = Router::new()

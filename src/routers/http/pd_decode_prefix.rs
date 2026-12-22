@@ -439,28 +439,6 @@ impl DecodePrefixTable {
         }
     }
 
-    /// Membership change: keep only the ranks of engines that stay Decode;
-    /// an engine that left or joined the Decode pool starts empty.
-    pub fn retain_engines(&self, staying_decode: &HashSet<String>) {
-        let mut inner = self.inner.lock();
-        let gone: Vec<(String, PdEndpoint)> = inner
-            .records
-            .iter()
-            .flat_map(|(session, per_session)| {
-                per_session
-                    .keys()
-                    .filter(|endpoint| !staying_decode.contains(&endpoint.http_url))
-                    .map(move |endpoint| (session.clone(), endpoint.clone()))
-            })
-            .collect();
-        for (session, endpoint) in &gone {
-            inner.remove(session, endpoint);
-        }
-        inner
-            .ranks
-            .retain(|endpoint, _| staying_decode.contains(&endpoint.http_url));
-    }
-
     #[cfg(test)]
     pub(crate) fn resident_blocks(&self, endpoint: &PdEndpoint) -> usize {
         self.inner
@@ -662,30 +640,6 @@ mod tests {
         drop(lease);
         assert_eq!(t.resident_blocks(&b), 0);
         assert_eq!(t.record_len("other", &a), Some(2));
-    }
-
-    #[test]
-    fn role_switch_clears_the_engines_that_left_or_joined_decode() {
-        let t = table(Some(100), Duration::from_secs(60));
-        let (a0, a1, b0) = (ep("http://a", 0), ep("http://a", 1), ep("http://b", 0));
-        let hashes = block_hashes(&tokens(8, 1), 4);
-        drop(t.record("s", &a0, hashes.clone()));
-        drop(t.record("s2", &a1, hashes.clone()));
-        let lease = t.record("s", &b0, hashes.clone());
-        // A leaves Decode (D -> P); B stays.
-        t.retain_engines(&HashSet::from(["http://b".to_string()]));
-        assert_eq!((t.resident_blocks(&a0), t.resident_blocks(&a1)), (0, 0));
-        assert_eq!(t.record_len("s", &b0), Some(2));
-        let scores = t.scores("s", &hashes, 9, &[a0.clone(), b0.clone()]);
-        assert_eq!(
-            (
-                scores.overlap_blocks.get(&a0),
-                scores.overlap_blocks.get(&b0)
-            ),
-            (None, Some(&2))
-        );
-        drop(lease);
-        assert_eq!(t.resident_blocks(&b0), 2);
     }
 
     #[test]

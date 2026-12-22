@@ -51,6 +51,19 @@ const SWEEP_INTERVAL_SECS: u64 = 60;
 struct SessionEntry {
     worker_url: String,
     last_access: Instant,
+    /// [SGLBAL] Prompt lengths of the session's legs placed by the prefill
+    /// affinity (`routers::http::pd_prefill_affinity`): (previous, last).
+    /// Always `(None, None)` with the switch off.
+    prompt_lens: (Option<u64>, Option<u64>),
+}
+
+/// [SGLBAL] A session's binding as the prefill affinity sees it (sglang
+/// `AffinityStore::bound`, sgl-router d939836 `policies_reorg/session_aware.rs:89`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionBinding {
+    pub worker_url: String,
+    /// Prompt length of the leg before the last one, and of the last one.
+    pub prompt_lens: (Option<u64>, Option<u64>),
 }
 
 /// Internal mutable state guarded by a single mutex so that "find least-loaded
@@ -189,6 +202,81 @@ impl StickyLeastLoadedPolicy {
         self.state.lock().unwrap().sessions.len()
     }
 
+    /// [SGLBAL] The session's live binding (sglang `AffinityStore::bound`):
+    /// `None` when unknown or expired. An expired entry is dropped exactly as
+    /// `select_worker_with_headers` drops it (count released); the access time
+    /// is refreshed only by [`Self::affinity_commit`].
+    pub(crate) fn affinity_binding(&self, session_id: &str) -> Option<SessionBinding> {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        Self::sweep_expired(&mut state, self.session_expiration, now);
+        let entry = state.sessions.get(session_id)?;
+        if now.duration_since(entry.last_access) < self.session_expiration {
+            return Some(SessionBinding {
+                worker_url: entry.worker_url.clone(),
+                prompt_lens: entry.prompt_lens,
+            });
+        }
+        if let Some(entry) = state.sessions.remove(session_id) {
+            Self::decrement_count(&mut state.active_counts, &entry.worker_url);
+        }
+        None
+    }
+
+    /// [SGLBAL] Bind or rebind the session to `worker_url` (sglang
+    /// `AffinityStore::bind`, `session_aware.rs:130,148`), keeping the
+    /// per-replica session counts exact, refresh its access time, and record
+    /// this leg's prompt length: a leg of a new length shifts (previous, last);
+    /// the same length again (a re-selection of the same leg) leaves them.
+    pub(crate) fn affinity_commit(
+        &self,
+        session_id: &str,
+        worker_url: &str,
+        prompt_len: Option<u64>,
+    ) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let state = &mut *state;
+        let previous = state.sessions.get(session_id).map(|e| e.worker_url.clone());
+        match previous {
+            Some(old) if old == worker_url => {}
+            Some(old) => {
+                Self::decrement_count(&mut state.active_counts, &old);
+                *state
+                    .active_counts
+                    .entry(worker_url.to_owned())
+                    .or_insert(0) += 1;
+            }
+            None => {
+                *state
+                    .active_counts
+                    .entry(worker_url.to_owned())
+                    .or_insert(0) += 1;
+            }
+        }
+        let entry = state
+            .sessions
+            .entry(session_id.to_owned())
+            .or_insert_with(|| SessionEntry {
+                worker_url: worker_url.to_owned(),
+                last_access: now,
+                prompt_lens: (None, None),
+            });
+        entry.worker_url = worker_url.to_owned();
+        entry.last_access = now;
+        if let Some(len) = prompt_len {
+            if entry.prompt_lens.1 != Some(len) {
+                entry.prompt_lens = (entry.prompt_lens.1, Some(len));
+            }
+        }
+    }
+
+    /// [SGLBAL] The selection counters `select_worker_with_headers` records,
+    /// for a choice the prefill affinity made on this policy's table.
+    pub(crate) fn record_affinity_selection(&self, worker: &Arc<dyn Worker>) {
+        self.record_selection(worker);
+    }
+
     /// Number of active sessions assigned to a specific replica. For tests.
     pub fn active_count_for(&self, worker_url: &str) -> usize {
         self.state
@@ -284,6 +372,7 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             SessionEntry {
                 worker_url: worker_url.clone(),
                 last_access: now,
+                prompt_lens: (None, None),
             },
         );
         *state.active_counts.entry(worker_url.clone()).or_insert(0) += 1;
@@ -309,24 +398,6 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
         } else {
             debug!("SLL: finish_session for unknown session '{}'", session_id);
         }
-    }
-
-    fn purge_workers(&self, worker_urls: &[String]) {
-        let gone: std::collections::HashSet<&str> =
-            worker_urls.iter().map(String::as_str).collect();
-        let mut state = self.state.lock().unwrap();
-        let before = state.sessions.len();
-        state
-            .sessions
-            .retain(|_, entry| !gone.contains(entry.worker_url.as_str()));
-        state
-            .active_counts
-            .retain(|url, _| !gone.contains(url.as_str()));
-        info!(
-            "SLL: purged {} session pin(s) of {} removed replica(s)",
-            before - state.sessions.len(),
-            worker_urls.len()
-        );
     }
 
     fn name(&self) -> &'static str {

@@ -40,6 +40,30 @@ pub(super) fn select_pd_pair(
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<PdSelection> {
+    select_pd_pair_binding(
+        loads,
+        prefill_workers,
+        decode_workers,
+        prefill_policy,
+        decode_policy,
+        context,
+        true,
+    )
+}
+
+/// [S11-F4] `select_pd_pair` with upstream vllm-project/router #500's
+/// `bind_decode` switch (07c20da, src/routers/http/pd_router.rs:108-150):
+/// `false` = the deferred admission, whose D pick is provisional and is made
+/// by `provisional_decode` without consulting the decode policy.
+pub(super) fn select_pd_pair_binding(
+    loads: &Loads,
+    prefill_workers: &[Arc<dyn Worker>],
+    decode_workers: &[Arc<dyn Worker>],
+    prefill_policy: &dyn LoadBalancingPolicy,
+    decode_policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    bind_decode: bool,
+) -> Option<PdSelection> {
     // Admission must not switch an endpoint between aggregate and per-rank
     // accounting while requests are live. Index existing granularities once
     // instead of rescanning every load key for every candidate.
@@ -87,26 +111,97 @@ pub(super) fn select_pd_pair(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let prefill = select_stage(
-        loads,
-        Stage::Prefill,
-        prefill_workers,
-        &prefill_endpoints,
-        &prefill_indices,
-        prefill_policy,
-        context,
-    )?;
-    let decode = select_stage(
-        loads,
-        Stage::Decode,
-        decode_workers,
-        &decode_endpoints,
-        &decode_indices,
-        decode_policy,
-        context,
-    )?;
+    // [SGLBAL] sglang's session affinity picks P on sticky_least_loaded's
+    // session table (off: `prefill_affinity` is None, the old path below).
+    let affinity = context.prefill_affinity.zip(
+        prefill_policy
+            .as_any()
+            .downcast_ref::<crate::policies::StickyLeastLoadedPolicy>(),
+    );
+    let prefill = if let Some((input, sll)) = affinity {
+        super::pd_prefill_affinity::select(
+            loads,
+            prefill_workers,
+            &prefill_endpoints,
+            &prefill_indices,
+            sll,
+            context,
+            input,
+            &mut rand::rng(),
+        )?
+    } else {
+        let prefill = select_stage(
+            loads,
+            Stage::Prefill,
+            prefill_workers,
+            &prefill_endpoints,
+            &prefill_indices,
+            prefill_policy,
+            context,
+        )?;
+        // [PADMIT] Over the pending-prefill cap, only this leg overflows to
+        // another P rank; the policy's session pin stays (off = unchanged).
+        super::pd_prefill_admit::admit(
+            loads,
+            &prefill_endpoints,
+            &prefill_indices,
+            prefill,
+            context.prefill_admission,
+            prefill_policy.name(),
+        )
+    };
+    let decode = if bind_decode {
+        select_stage(
+            loads,
+            Stage::Decode,
+            decode_workers,
+            &decode_endpoints,
+            &decode_indices,
+            decode_policy,
+            context,
+        )?
+    } else {
+        // [S11-F4, upstream #500] The deferred pickup is provisional: it only
+        // proves an eligible D exists and seeds the request identity. Scoring
+        // it through the policy would consume the decode tie cursor, so the
+        // commitment -- which advances the cursor itself -- would start one
+        // tick late and break the tie rotation (every other tied D rank only).
+        provisional_decode(loads, &decode_endpoints, &decode_indices)?
+    };
 
     Some(PdSelection { prefill, decode })
+}
+
+/// [S11-F4] Deterministic stand-in for a decode decision that will be taken
+/// later (upstream vllm-project/router 07c20da `provisional_decode`,
+/// src/routers/http/pd_router.rs:154-184, verbatim): the lowest projected
+/// occupancy, first index on a tie, and no policy state consulted, so a pick
+/// that may be discarded cannot bias later decisions.
+fn provisional_decode(
+    loads: &Loads,
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+) -> Option<StageDecision> {
+    let (worker_index, endpoint) = indices
+        .iter()
+        .map(|&index| (index, endpoints[index].clone()))
+        .min_by_key(|(_, endpoint)| {
+            loads
+                .get(&(Stage::Decode, endpoint.clone()))
+                .copied()
+                .unwrap_or_default()
+                .occupancy(Stage::Decode)
+        })?;
+    Some(StageDecision {
+        fallback_reason: None,
+        credited_prefix_tokens: None,
+        worker_index,
+        endpoint,
+        score: None,
+        new_prefill_tokens: None,
+        affinity_outcome: None,
+        affinity: None,
+    })
 }
 
 /// [jwmc2.2 D-after-P] Decode-only selection over the supplied (live) load
@@ -118,6 +213,20 @@ pub(super) fn select_decode_stage(
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
     prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
+) -> Option<StageDecision> {
+    select_decode_stage_kv(loads, decode_workers, decode_policy, context, prefix, None)
+}
+
+/// [KVBAL] `select_decode_stage` with the optional KV balance (`balance`:
+/// the request's inputs and whether a set where no rank fits is refused,
+/// `strict`, instead of taking the least overflow). `None` = unchanged.
+pub(super) fn select_decode_stage_kv(
+    loads: &Loads,
+    decode_workers: &[Arc<dyn Worker>],
+    decode_policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
+    balance: Option<(&super::pd_decode_kvbal::KvBalanceRequest, bool)>,
 ) -> Option<StageDecision> {
     let decode_endpoints: Vec<_> = decode_workers
         .iter()
@@ -145,6 +254,63 @@ pub(super) fn select_decode_stage(
         .collect();
     if decode_indices.is_empty() {
         return None;
+    }
+    // [KVBAL] KV balance on top of the kv_aware D cost (session affinity
+    // keeps its own sticky choice).
+    if let (Some((balance, strict)), Some(kv)) = (
+        balance,
+        kv_aware_ops(decode_policy).filter(|kv| !kv.session_affinity_enabled()),
+    ) {
+        let candidates: Vec<PdEndpoint> = decode_indices
+            .iter()
+            .map(|&index| decode_endpoints[index].clone())
+            .collect();
+        let base: Vec<f64> = candidates
+            .iter()
+            .map(|endpoint| {
+                let load = loads
+                    .get(&(Stage::Decode, endpoint.clone()))
+                    .copied()
+                    .unwrap_or_default();
+                match prefix {
+                    Some(prefix) => {
+                        prefix.cost(endpoint, load.decode_blocks, load.occupancy(Stage::Decode))
+                    }
+                    // kv_aware's least committed legs, the incoming one included
+                    None => (load.occupancy(Stage::Decode) + 1) as f64,
+                }
+            })
+            .collect();
+        let balanced = super::pd_decode_kvbal::balance(balance, loads, &candidates, &base);
+        let (picked, outcome) = balanced.pick(strict, |ranks| kv.pick_decode(ranks))?;
+        let worker_index = decode_indices[picked];
+        balanced.publish(outcome, &candidates[picked]);
+        crate::metrics::RouterMetrics::record_prefix_routing_decision(
+            "kv_aware",
+            "decode",
+            match prefix {
+                Some(prefix)
+                    if prefix
+                        .overlap_blocks
+                        .get(&candidates[picked])
+                        .is_some_and(|blocks| *blocks > 0) =>
+                {
+                    "prefix_hit"
+                }
+                Some(_) => "prefix_miss",
+                None => "occupancy",
+            },
+        );
+        return Some(StageDecision {
+            fallback_reason: None,
+            credited_prefix_tokens: None,
+            worker_index,
+            endpoint: candidates[picked].clone(),
+            score: Some(balanced.costs[picked]),
+            new_prefill_tokens: None,
+            affinity_outcome: None,
+            affinity: None,
+        });
     }
     // [jwmc2.2] Prefix-aware kv_aware Decode: Dynamo's decode cost with cache
     // credit, argmin with kv_aware's rotating ties (temperature 0).
@@ -213,12 +379,23 @@ pub(super) fn select_decode_stage_long(
     context: &PdRequestContext<'_>,
     prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
     long: Option<&super::pd_decode_bucket::LongRequest>,
+    balance: Option<&super::pd_decode_kvbal::KvBalanceRequest>,
 ) -> Option<StageDecision> {
     use super::pd_decode_bucket::record_long_decision;
+    // [KVBAL] Over every candidate the least overflow is taken when no rank
+    // fits; inside the preferred set that falls back to every candidate.
+    let everywhere = balance.map(|balance| (balance, false));
     let Some((long, placement)) =
         long.and_then(|long| long.placement(loads).map(|placement| (long, placement)))
     else {
-        return select_decode_stage(loads, decode_workers, decode_policy, context, prefix);
+        return select_decode_stage_kv(
+            loads,
+            decode_workers,
+            decode_policy,
+            context,
+            prefix,
+            everywhere,
+        );
     };
     let outcome = match long.preferred_indices(&placement, loads, decode_workers) {
         Ok(indices) => {
@@ -226,7 +403,9 @@ pub(super) fn select_decode_stage_long(
                 .iter()
                 .map(|&index| decode_workers[index].clone())
                 .collect();
-            match select_decode_stage(loads, &subset, decode_policy, context, prefix) {
+            let preferred = balance.map(|balance| (balance, true));
+            match select_decode_stage_kv(loads, &subset, decode_policy, context, prefix, preferred)
+            {
                 Some(mut decision) => {
                     decision.worker_index = indices[decision.worker_index];
                     record_long_decision(placement.mode, placement.class, "preferred");
@@ -238,7 +417,14 @@ pub(super) fn select_decode_stage_long(
         Err(outcome) => outcome,
     };
     record_long_decision(placement.mode, placement.class, outcome);
-    select_decode_stage(loads, decode_workers, decode_policy, context, prefix)
+    select_decode_stage_kv(
+        loads,
+        decode_workers,
+        decode_policy,
+        context,
+        prefix,
+        everywhere,
+    )
 }
 
 fn select_stage(
@@ -546,7 +732,7 @@ pub struct PdRouterBase {
 }
 
 /// Build the workers backing one server URL, one per engine the server fronts.
-pub(super) fn build_dp_workers(
+fn build_dp_workers(
     url: &str,
     dp_size: usize,
     worker_type: WorkerType,
@@ -771,13 +957,16 @@ impl PdRouterBase {
         let prefill_policy = self.policy_registry.get_prefill_policy();
         let decode_policy = self.policy_registry.get_decode_policy();
         let admitted = self.pd_load.admit_deferred(|loads| {
-            select_pd_pair(
+            // [S11-F4] provisional D: the decode policy is not consulted
+            // (its tie cursor advances once per request, at the commit)
+            select_pd_pair_binding(
                 loads,
                 prefill_workers,
                 decode_workers,
                 prefill_policy.as_ref(),
                 decode_policy.as_ref(),
                 context,
+                false,
             )
         });
         if let Some((selection, attempt)) = &admitted {
@@ -813,6 +1002,7 @@ impl PdRouterBase {
         prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
         request_blocks: u64,
         long: Option<&super::pd_decode_bucket::LongRequest>,
+        balance: Option<&super::pd_decode_kvbal::KvBalanceRequest>,
     ) -> Option<StageDecision> {
         let decode_policy = self.policy_registry.get_decode_policy();
         // [jwmc2.3] Charge the prompt blocks whenever they are known (prefix
@@ -831,6 +1021,7 @@ impl PdRouterBase {
                 context,
                 prefix,
                 long,
+                balance,
             )
         })?;
         if let Some(outcome) = decision.affinity_outcome {
@@ -1087,7 +1278,7 @@ impl PdRouterBase {
     }
 
     /// Register a worker and notify the policy registry.
-    pub(super) fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
+    fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
         self.worker_registry.register(worker_arc.clone());
         let model_id = worker_arc.model_id();
         let policy = self.policy_registry.on_worker_added(model_id, None);
@@ -1100,41 +1291,6 @@ impl PdRouterBase {
                 cache_aware.init_workers(&model_workers);
             }
         }
-    }
-
-    /// Runtime P/D membership: remove every worker of `base_url` in one pool,
-    /// notifying the policies as the removal endpoints do. Synchronous: it runs
-    /// under the membership write guard. Returns the removed worker URLs.
-    pub(super) fn unregister_base_url(&self, base_url: &str, decode: bool) -> Vec<String> {
-        let workers = if decode {
-            self.worker_registry.get_decode_workers()
-        } else {
-            self.worker_registry.get_prefill_workers()
-        };
-        let mut removed = Vec::new();
-        for worker in workers.iter().filter(|w| w.base_url() == base_url) {
-            let url = worker.url().to_string();
-            if self.worker_registry.remove_by_url(&url).is_none() {
-                continue;
-            }
-            if decode {
-                if let Some(kv) = kv_aware_ops(self.policy_registry.get_decode_policy().as_ref()) {
-                    kv.unregister_worker(&url);
-                }
-            }
-            let model_id = worker.model_id();
-            self.policy_registry.on_worker_removed(model_id);
-            if let Some(policy) = self.policy_registry.get_policy(model_id) {
-                if let Some(cache_aware) = policy
-                    .as_any()
-                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                {
-                    cache_aware.remove_worker_by_url(&url);
-                }
-            }
-            removed.push(url);
-        }
-        removed
     }
 
     pub async fn remove_prefill_server(&self, url: &str) -> Result<String, PDRouterError> {
@@ -1602,6 +1758,8 @@ impl PdRouterBase {
             affinity_key: None,
             cache_salt: None,
             route: "/health_generate",
+            prefill_admission: None,
+            prefill_affinity: None,
         };
         let (selection, _attempt) =
             match self.select_and_admit(prefill_workers, decode_workers, &context) {
@@ -2131,6 +2289,8 @@ mod tests {
             affinity_key: None,
             cache_salt: None,
             route: "/health_generate",
+            prefill_admission: None,
+            prefill_affinity: None,
         };
         let (selection, attempt) = router
             .select_and_admit(&prefill_workers, &decode_workers, &context)
@@ -2159,6 +2319,8 @@ mod tests {
             affinity_key: None,
             cache_salt: None,
             route: "/health_generate",
+            prefill_admission: None,
+            prefill_affinity: None,
         };
         assert!(router.select_and_admit(&empty, &empty, &context).is_none());
         assert!(router.pd_load.snapshot().is_empty());
@@ -2923,6 +3085,8 @@ mod admission_tests {
             affinity_key: None,
             cache_salt: None,
             route: "/v1/completions",
+            prefill_admission: None,
+            prefill_affinity: None,
         }
     }
 
@@ -2948,6 +3112,8 @@ mod admission_tests {
             affinity_key: Some(affinity_key(session)),
             cache_salt: None,
             route: "/v1/completions",
+            prefill_admission: None,
+            prefill_affinity: None,
         }
     }
 
@@ -3368,6 +3534,50 @@ mod admission_tests {
         );
     }
 
+    /// [S11-F4] Adapted from upstream vllm-project/router 07c20da
+    /// `provisional_decode_pick_does_not_consume_the_tie_cursor`
+    /// (src/routers/http/pd_router.rs:3015-3058): our ledger commits through
+    /// `PdAttempt::commit_decode` instead of `manager.commit_decode`.
+    #[test]
+    fn provisional_decode_pick_does_not_consume_the_tie_cursor() {
+        let manager = Arc::new(PdLoadManager::default());
+        let p = pool("p", 1);
+        let d = pool("d", 2);
+        let policy = KvAwarePolicy::default();
+        let deferred = |loads: &Loads| {
+            select_pd_pair_binding(loads, &p, &d, &policy, &policy, &context(), false)
+        };
+        // A pickup that may be discarded must leave the policy untouched, or
+        // the commitment starts one tie step late and the rotation degrades.
+        let provisional: Vec<_> = (0..3)
+            .map(|_| {
+                let (selection, attempt) = manager.admit_deferred(deferred).unwrap();
+                drop(attempt);
+                selection.decode.endpoint.http_url
+            })
+            .collect();
+        assert!(
+            provisional.windows(2).all(|pair| pair[0] == pair[1]),
+            "provisional pick moved: {provisional:?}"
+        );
+        // The commitment advances the cursor once per request, so idle ties rotate.
+        let committed: Vec<_> = (0..2)
+            .map(|_| {
+                let (_, attempt) = manager.admit_deferred(deferred).unwrap();
+                attempt.finish_prefill();
+                attempt
+                    .commit_decode(0, |loads| {
+                        select_decode_stage(loads, &d, &policy, &context(), None)
+                    })
+                    .expect("the commitment should land")
+                    .endpoint
+                    .http_url
+            })
+            .collect();
+        assert_ne!(committed[0], committed[1]);
+        assert!(manager.snapshot().is_empty());
+    }
+
     #[test]
     fn deferred_admission_still_requires_an_eligible_decode() {
         let manager = Arc::new(PdLoadManager::default());
@@ -3693,6 +3903,8 @@ mod admission_tests {
                 affinity_key: None,
                 cache_salt: None,
                 route: "/v1/completions",
+                prefill_admission: None,
+                prefill_affinity: None,
             }
         }
 

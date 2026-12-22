@@ -1,8 +1,8 @@
 //! A P leg that fails on its connection before any response is resent once on
-//! a new connection; when the P leg fails for good, the D leg is dropped at
-//! once (its engine sees the disconnect) instead of waiting for the KV.
+//! a new connection (sequential Mooncake dispatch: D is never sent before P
+//! succeeded).
 
-use super::membership_tests::{fake_engine, router, send, FakeEngine};
+use super::dafterp_tests::{fake_engine, router, send, FakeEngine};
 use super::*;
 use crate::policies::ConsistentHashPolicy;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// What a raw engine does with a POST.
 #[derive(Clone, Copy, PartialEq)]
-enum OnPost {
+pub(super) enum OnPost {
     /// Close the connection without any response (a server that closed a
     /// pooled keep-alive connection, or reset it), for the first `n` POSTs.
     DropFirst(usize),
@@ -21,10 +21,10 @@ enum OnPost {
 }
 
 #[derive(Default)]
-struct RawStats {
-    posts: AtomicUsize,
-    disconnects: AtomicUsize,
-    bodies: parking_lot::Mutex<Vec<Value>>,
+pub(super) struct RawStats {
+    pub(super) posts: AtomicUsize,
+    pub(super) disconnects: AtomicUsize,
+    pub(super) bodies: parking_lot::Mutex<Vec<Value>>,
 }
 
 /// Read one HTTP/1 request (head and Content-Length body).
@@ -70,7 +70,7 @@ async fn reply(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
 
 /// An engine on a raw socket: GETs (/health, /metrics) are answered, POSTs
 /// follow `on_post`. Returns its URL and stats.
-async fn raw_engine(on_post: OnPost) -> (String, Arc<RawStats>) {
+pub(super) async fn raw_engine(on_post: OnPost) -> (String, Arc<RawStats>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let stats = Arc::new(RawStats::default());
@@ -137,98 +137,39 @@ fn transfer_ids(stats: &RawStats) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropped_prefill_connection_is_resent_once_in_both_dispatch_modes() {
-    for concurrent in [false, true] {
-        let boot = fake_engine("P", true).await;
-        let (p_url, p) = raw_engine(OnPost::DropFirst(1)).await;
-        let d = fake_engine("D", true).await;
-        let prefill = prefill_at(&p_url, &boot);
-        let ch = Arc::new(ConsistentHashPolicy::new());
-        let router = router(&[&prefill], &[&d], &[], ch, false, concurrent).await;
-        let (status, body) = send(&router, "x", None).await;
-        assert_eq!(status, StatusCode::OK, "concurrent={concurrent}: {body}");
-        assert_eq!(p.posts.load(Ordering::SeqCst), 2);
-        let ids = transfer_ids(&p);
-        assert_eq!(ids[0], ids[1], "the resend keeps the transfer D waits for");
-        let d_legs = d.legs.lock().clone();
-        assert_eq!(d_legs.len(), 1, "concurrent={concurrent}");
-        assert!(d_legs[0]
-            .remote_engine_id
-            .as_deref()
-            .unwrap()
-            .starts_with("eid-P-"));
-    }
+async fn dropped_prefill_connection_is_resent_once() {
+    let boot = fake_engine("P").await;
+    let (p_url, p) = raw_engine(OnPost::DropFirst(1)).await;
+    let d = fake_engine("D").await;
+    let prefill = prefill_at(&p_url, &boot);
+    let ch = Arc::new(ConsistentHashPolicy::new());
+    let router = router(&[&prefill], &[&d], ch).await;
+    let (status, body) = send(&router, "x", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(p.posts.load(Ordering::SeqCst), 2);
+    let ids = transfer_ids(&p);
+    assert_eq!(ids[0], ids[1], "the resend keeps the leg's transfer_id");
+    let d_legs = d.legs.lock().clone();
+    assert_eq!(d_legs.len(), 1);
+    assert!(d_legs[0]
+        .remote_engine_id
+        .as_deref()
+        .unwrap()
+        .starts_with("eid-P-"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_status_from_prefill_is_not_resent() {
-    let boot = fake_engine("P", true).await;
+    let boot = fake_engine("P").await;
     let (p_url, p) = raw_engine(OnPost::Status503).await;
-    let d = fake_engine("D", true).await;
+    let d = fake_engine("D").await;
     let prefill = prefill_at(&p_url, &boot);
-    let router = router(
-        &[&prefill],
-        &[&d],
-        &[],
-        Arc::new(ConsistentHashPolicy::new()),
-        false,
-        false,
-    )
-    .await;
+    let router = router(&[&prefill], &[&d], Arc::new(ConsistentHashPolicy::new())).await;
     let (status, _) = send(&router, "x", None).await;
     assert!(status.is_server_error());
     assert_eq!(p.posts.load(Ordering::SeqCst), 1);
     // Sequential dispatch never sends D before P succeeded.
     assert!(d.legs.lock().is_empty());
-}
-
-/// Concurrent Mooncake dispatch: P fails on its connection twice (the resend
-/// too). The client gets the error at once and D's engine sees its
-/// connection closed, well before any KV timeout.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_prefill_drops_the_waiting_decode_leg_at_once() {
-    let boot = fake_engine("P", true).await;
-    let (p_url, p) = raw_engine(OnPost::DropFirst(usize::MAX)).await;
-    let (d_url, d) = raw_engine(OnPost::HoldUntilDisconnect).await;
-    let prefill = prefill_at(&p_url, &boot);
-    let decode = Arc::new(FakeEngine {
-        name: "D".into(),
-        url: d_url,
-        ..Default::default()
-    });
-    let router = router(
-        &[&prefill],
-        &[&decode],
-        &[],
-        Arc::new(ConsistentHashPolicy::new()),
-        false,
-        true,
-    )
-    .await;
-    let started = std::time::Instant::now();
-    let (status, _) =
-        tokio::time::timeout(std::time::Duration::from_secs(10), send(&router, "x", None))
-            .await
-            .expect("a failed P must not wait for D");
-    assert!(status.is_server_error());
-    assert_eq!(
-        p.posts.load(Ordering::SeqCst),
-        2,
-        "one resend, then give up"
-    );
-    for _ in 0..100 {
-        if d.disconnects.load(Ordering::SeqCst) == 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(d.posts.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        d.disconnects.load(Ordering::SeqCst),
-        1,
-        "D's connection must be closed"
-    );
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[tokio::test]
@@ -249,4 +190,65 @@ async fn only_connection_failures_count() {
     };
     let err = client.post(&refused).body("{}").send().await.unwrap_err();
     assert!(is_connection_failure(&err), "{err:?}");
+}
+
+/// [S11-F2] The resend's log line names the leg's body request_id and
+/// transfer_id (both repeated by the resend), so an engine-side duplicate can
+/// be matched afterwards.
+#[derive(Clone, Default)]
+struct Captured(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn s11_f2_prefill_resend_log_names_request_and_transfer_ids() {
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+    let boot = fake_engine("P").await;
+    let (p_url, p) = raw_engine(OnPost::DropFirst(1)).await;
+    let d = fake_engine("D").await;
+    let prefill = prefill_at(&p_url, &boot);
+    let router = router(&[&prefill], &[&d], Arc::new(ConsistentHashPolicy::new())).await;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", "s".parse().unwrap());
+    let response = router
+        .route_transparent(
+            Some(&headers),
+            "/v1/completions",
+            &Method::POST,
+            json!({"model": "m", "prompt": "x", "max_tokens": 2, "request_id": "rid-s11-f2"}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let tid = transfer_ids(&p)[0].clone();
+    let log = String::from_utf8_lossy(&captured.0.lock()).into_owned();
+    let line = log
+        .lines()
+        .find(|l| l.contains("resending once"))
+        .unwrap_or_else(|| panic!("no resend line in {log}"));
+    assert!(
+        line.contains("rid-s11-f2") && line.contains(&tid),
+        "the resend line must name request_id rid-s11-f2 and transfer_id {tid}: {line}"
+    );
 }

@@ -35,6 +35,7 @@
 //! no capacity = no room check). Lengths are prompt lengths at the D commit
 //! (the output tokens of a turn are small against 100k+ contexts).
 
+use super::pd_decode_kvbal::{self, KvBalanceParams};
 use super::pd_types::{Loads, PdEndpoint, Stage};
 use crate::core::Worker;
 use serde::Serialize;
@@ -127,6 +128,9 @@ pub struct PdTuningParams {
     pub long_engines: Option<u64>,
     /// `bucket`: the long share of the D engines when `long_engines` is unset.
     pub long_frac: f64,
+    /// [KVBAL] The KV balance of the D choice (`kv_balance*` keys).
+    #[serde(flatten)]
+    pub kv_balance: KvBalanceParams,
 }
 
 impl Default for PdTuningParams {
@@ -138,8 +142,14 @@ impl Default for PdTuningParams {
             long_ctx_tokens: DEFAULT_LONG_CTX_TOKENS,
             long_engines: DEFAULT_LONG_ENGINES,
             long_frac: DEFAULT_LONG_FRAC,
+            kv_balance: KvBalanceParams::default(),
         }
     }
+}
+
+/// Every runtime key: the PD tuning keys, then the KV balance keys.
+pub fn all_keys() -> impl Iterator<Item = &'static str> {
+    KEYS.iter().chain(pd_decode_kvbal::KEYS.iter()).copied()
 }
 
 /// One changed value: (name, old, new).
@@ -195,6 +205,7 @@ impl PdTuningParams {
                 body.insert(key.into(), value);
             }
         }
+        KvBalanceParams::env_body(&env, &mut body)?;
         Self::default()
             .updated(&Value::Object(body))
             .map(|(params, _)| params)
@@ -235,7 +246,13 @@ impl PdTuningParams {
                     .map(|v| next.long_engines = Some(v))
                     .map_err(|e| format!("{e} or null (= long_frac)")),
                 "long_frac" => number_in(value, LONG_FRAC_RANGE).map(|v| next.long_frac = v),
-                _ => Err(format!("unknown key (known: {})", KEYS.join(", "))),
+                _ => match next.kv_balance.apply(key, value) {
+                    Some(result) => result,
+                    None => Err(format!(
+                        "unknown key (known: {})",
+                        all_keys().collect::<Vec<_>>().join(", ")
+                    )),
+                },
             };
             if let Err(error) = result {
                 errors.push(format!("{key}={value}: {error}"));
@@ -245,10 +262,9 @@ impl PdTuningParams {
             return Err(errors.join("; "));
         }
         let (old, new) = (self.to_json(), next.to_json());
-        let changes = KEYS
-            .iter()
-            .filter(|key| old[**key] != new[**key])
-            .map(|key| (*key, old[*key].clone(), new[*key].clone()))
+        let changes = all_keys()
+            .filter(|key| old[*key] != new[*key])
+            .map(|key| (key, old[key].clone(), new[key].clone()))
             .collect();
         Ok((next, changes))
     }
@@ -263,7 +279,19 @@ impl PdTuningParams {
         set("long_ctx_tokens", self.long_ctx_tokens as f64);
         set("long_engines", self.long_engines.map_or(-1.0, |k| k as f64));
         set("long_frac", self.long_frac);
+        self.kv_balance.publish();
     }
+}
+
+/// Engine base URLs of a pool, in registration order (the placement's
+/// universe).
+pub(super) fn base_urls(workers: &[Arc<dyn Worker>]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    workers
+        .iter()
+        .map(|worker| worker.base_url().to_string())
+        .filter(|url| seen.insert(url.clone()))
+        .collect()
 }
 
 fn number_in(value: &Value, (lo, hi): (f64, f64)) -> Result<f64, String> {
@@ -390,6 +418,13 @@ impl PdTuning {
         self.block_size
     }
 
+    /// [KVBAL] The D prefix capacity per rank in tokens (the KV balance's
+    /// default capacity).
+    pub fn capacity_tokens(&self) -> Option<u64> {
+        self.capacity_blocks
+            .map(|blocks| blocks.saturating_mul(self.block_size as u64))
+    }
+
     /// Check `bearer` against the admin key in constant time.
     pub fn check_admin(&self, bearer: Option<&str>) -> AdminAuth {
         let Some(key) = &self.admin_key else {
@@ -466,16 +501,22 @@ impl PdTuning {
         let view = self.engine_view(params.long_ctx_tokens);
         let mut engines: Vec<_> = view.iter().collect();
         engines.sort_by(|a, b| a.0.cmp(b.0));
+        let mut ranges = json!({
+            "overlap_score_credit": [CREDIT_RANGE.0, CREDIT_RANGE.1],
+            "long_mode": ["off", "bucket", "match"],
+            "long_ctx_tokens": [LONG_CTX_TOKENS_RANGE.0, LONG_CTX_TOKENS_RANGE.1],
+            "long_engines": [LONG_ENGINES_RANGE.0, LONG_ENGINES_RANGE.1],
+            "long_frac": [LONG_FRAC_RANGE.0, LONG_FRAC_RANGE.1],
+        });
+        if let (Some(ranges), Value::Object(kv)) =
+            (ranges.as_object_mut(), KvBalanceParams::ranges())
+        {
+            ranges.extend(kv);
+        }
         json!({
             "applies": true,
             "params": params.to_json(),
-            "ranges": {
-                "overlap_score_credit": [CREDIT_RANGE.0, CREDIT_RANGE.1],
-                "long_mode": ["off", "bucket", "match"],
-                "long_ctx_tokens": [LONG_CTX_TOKENS_RANGE.0, LONG_CTX_TOKENS_RANGE.1],
-                "long_engines": [LONG_ENGINES_RANGE.0, LONG_ENGINES_RANGE.1],
-                "long_frac": [LONG_FRAC_RANGE.0, LONG_FRAC_RANGE.1],
-            },
+            "ranges": ranges,
             "long_engines_in_force": if params.long_mode == LongMode::Bucket {
                 json!(self.long_set())
             } else {
@@ -484,6 +525,10 @@ impl PdTuning {
             "match_slack_tokens": MATCH_SLACK_TOKENS,
             "block_size": self.block_size,
             "kv_capacity_blocks_per_rank": self.capacity_blocks,
+            "kv_balance_capacity_tokens_in_force": params
+                .kv_balance
+                .capacity_tokens
+                .or(self.capacity_tokens()),
             "decode_engines_with_legs": engines.iter().map(|(engine, ctx)| json!({
                 "engine": engine,
                 "max_prompt_tokens": ctx.max_tokens,
@@ -761,6 +806,7 @@ mod tests {
                 long_ctx_tokens: 150_000,
                 long_engines: Some(3),
                 long_frac: 0.25,
+                kv_balance: KvBalanceParams::default(),
             }
         );
         assert_eq!(
@@ -783,6 +829,53 @@ mod tests {
         }
         // a credit beyond the runtime range is a startup error too
         assert!(PdTuningParams::from_env(|_| None, true, 17.0).is_err());
+    }
+
+    #[test]
+    fn kv_balance_keys_parse_from_env_and_update_with_the_rest() {
+        use crate::routers::http::pd_decode_kvbal::{ALPHA_ENV, CAPACITY_TOKENS_ENV, ENABLE_ENV};
+        let env = |name: &str| {
+            match name {
+                ENABLE_ENV => Some("true"),
+                ALPHA_ENV => Some("2"),
+                CAPACITY_TOKENS_ENV => Some("3000000"),
+                LONG_MODE_ENV => Some("bucket"),
+                _ => None,
+            }
+            .map(String::from)
+        };
+        let p = PdTuningParams::from_env(env, true, 1.0).unwrap();
+        assert_eq!(p.long_mode, LongMode::Bucket);
+        assert_eq!(
+            p.kv_balance,
+            KvBalanceParams {
+                enabled: true,
+                alpha: 2.0,
+                capacity_tokens: Some(3_000_000),
+                ..Default::default()
+            }
+        );
+        let bad = |name: &str| (name == ALPHA_ENV).then(|| "-1".to_string());
+        assert!(PdTuningParams::from_env(bad, true, 1.0).is_err());
+        let t = tuning(Some(1000));
+        assert_eq!(t.capacity_tokens(), Some(64_000));
+        // one bad KV balance key refuses the whole update
+        assert!(t
+            .update(&json!({"long_mode": "bucket", "kv_balance_engine_beta": 99}))
+            .is_err());
+        assert_eq!(t.params(), PdTuningParams::default());
+        let (_, new, changes) = t
+            .update(&json!({"kv_balance": true, "kv_balance_output_tokens": 1024}))
+            .unwrap();
+        assert!(new.kv_balance.enabled);
+        assert_eq!(
+            changes.iter().map(|c| c.0).collect::<Vec<_>>(),
+            ["kv_balance", "kv_balance_output_tokens"]
+        );
+        let snapshot = t.snapshot();
+        assert_eq!(snapshot["params"]["kv_balance"], true);
+        assert_eq!(snapshot["kv_balance_capacity_tokens_in_force"], 64_000);
+        assert_eq!(snapshot["ranges"]["kv_balance_alpha"], json!([0.0, 64.0]));
     }
 
     #[test]
