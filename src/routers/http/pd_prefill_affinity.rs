@@ -130,6 +130,7 @@ pub struct AffinityConfig {
     /// uncached tokens.
     pub max_pending_prefill_tokens: Option<u64>,
     pub scope: Scope,
+    pub intra_engine: bool,
 }
 
 impl AffinityConfig {
@@ -143,6 +144,7 @@ impl AffinityConfig {
             no_admissible: NoAdmissible::Keep,
             max_pending_prefill_tokens: None,
             scope: Scope::Engine,
+            intra_engine: false,
         }
     }
 
@@ -221,6 +223,7 @@ impl AffinityConfig {
             Some("engine_rank") => config.scope = Scope::EngineRank,
             Some(other) => return Err(bad(SCOPE_ENV, other, "engine, rank or engine_rank")),
         }
+        config.intra_engine = super::pd_intra_engine::enabled(&get)?;
         Ok(Some(config))
     }
 }
@@ -558,6 +561,54 @@ pub(super) fn select(
         Scope::Engine => view.engine_load[view.engine_of(index)],
         Scope::Rank | Scope::EngineRank => view.rank_load[&index],
     };
+    let local_balance = config.intra_engine && scope == Scope::EngineRank;
+    let work = |i: usize| {
+        loads
+            .get(&(Stage::Prefill, endpoints[i].clone()))
+            .map_or(0, |load| load.prefill_work)
+    };
+    let least_work = |index: usize, bound: bool| {
+        if leg.is_none()
+            || endpoints[index].dp_rank.is_none()
+            || view.rank_load[&index].pending.is_none()
+        {
+            return index;
+        }
+        let ranks = &engines[view.engine_of(index)].members;
+        let owner_work = work(index);
+        let mut selected = index;
+        let mut minimum = owner_work;
+        for &i in ranks {
+            if i == index || endpoints[i].dp_rank.is_none() {
+                continue;
+            }
+            if view.rank_load[&i].pending.is_none() {
+                if bound {
+                    return index;
+                }
+                continue;
+            }
+            let load = work(i);
+            // Only the busiest owner can move, even when two other ranks
+            // in this engine are very far apart.
+            if bound && load > owner_work {
+                return index;
+            }
+            if load < minimum && view.rank_admitted(i) {
+                selected = i;
+                minimum = load;
+            }
+        }
+        // Strictly above 2:1. Positive vs zero can move; zero vs zero stays.
+        if bound && owner_work <= minimum.saturating_mul(2) {
+            return index;
+        }
+        if selected != index {
+            metrics::counter!("vllm_router_pd_intra_engine_moves_total", "stage" => "prefill")
+                .increment(1);
+        }
+        selected
+    };
     let finish = |index: usize, charge: Option<u64>, outcome: &'static str| {
         if let Some(session) = session {
             sll.affinity_commit(session, workers[index].url(), leg);
@@ -580,7 +631,19 @@ pub(super) fn select(
         );
         StageDecision {
             fallback_reason: (outcome == "session_rebound").then_some("prefill_affinity_rebound"),
-            credited_prefix_tokens: None,
+            prefill_work: if local_balance {
+                leg.zip(charge).map_or(0, |(length, uncached)| {
+                    u128::from(length) * u128::from(uncached)
+                })
+            } else {
+                0
+            },
+            credited_prefix_tokens: if local_balance {
+                leg.zip(charge)
+                    .map(|(total, uncached)| total.saturating_sub(uncached))
+            } else {
+                None
+            },
             worker_index: index,
             endpoint: endpoints[index].clone(),
             score: None,
@@ -615,6 +678,21 @@ pub(super) fn select(
                 prompt
             }
         });
+        if local_balance {
+            let selected = least_work(owner_index, true);
+            if selected != owner_index {
+                // Sibling ranks use the same Mooncake pool. Preserve the
+                // session estimate; actual local/remote hits are known only
+                // after dispatch. Existing legs keep their original charges.
+                return Some(finish(selected, owner_charge, "session_rebound"));
+            }
+            if rejected {
+                return no_admissible(config, || {
+                    finish(owner_index, owner_charge, "no_admissible_kept")
+                });
+            }
+            return Some(finish(owner_index, owner_charge, "session_primary"));
+        }
         if !rejected && config.mode != AffinityMode::Balanced {
             return Some(finish(owner_index, owner_charge, "session_primary"));
         }
@@ -716,7 +794,13 @@ pub(super) fn select(
         "no_session"
     };
     if let Some(index) = pick(true, rng) {
-        return Some(finish(index, leg, outcome));
+        // New sessions have the same incoming charge on each sibling.
+        let chosen = if local_balance {
+            least_work(index, false)
+        } else {
+            index
+        };
+        return Some(finish(chosen, leg, outcome));
     }
     match config.no_admissible {
         NoAdmissible::Reject => {
@@ -1683,5 +1767,122 @@ mod tests {
         assert_eq!(pending(o1.prefill.worker_index), (2, 0, 2));
         drop((x, y));
         assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn intra_engine_prefill_charges_per_leg_and_releases_once() {
+        let manager = PdLoadManager::default();
+        let f = Fleet::new(1, 2);
+        let d: Vec<Arc<dyn Worker>> = vec![Arc::new(DPAwareWorker::new(
+            "http://d".into(),
+            0,
+            1,
+            WorkerType::Decode,
+        ))];
+        let dp = StickyLeastLoadedPolicy::with_expiration_secs(3600);
+        let mut cfg = config(AffinityMode::Prefer);
+        cfg.scope = Scope::EngineRank;
+        cfg.intra_engine = true;
+        f.bind("warm", 0, 0, Some(9900));
+        f.bind("cold", 0, 1, None);
+        let admit = |session, tokens, deferred| {
+            let hdr = headers(Some(session));
+            let mut ctx = context(&hdr);
+            ctx.prefill_affinity = Some(PrefillAffinity {
+                config: cfg,
+                leg_tokens: Some(tokens),
+            });
+            let select = |l: &Loads| select_pd_pair(l, &f.workers, &d, &f.sll, &dp, &ctx);
+            if deferred {
+                manager.admit_deferred(select)
+            } else {
+                manager.admit(select)
+            }
+            .unwrap()
+        };
+        let (_, c) = admit("cold", 800, true);
+        let (_, a) = admit("warm", 10000, true);
+        let (_, b) = admit("warm", 10100, false);
+
+        let work = |rank: usize| {
+            manager
+                .snapshot()
+                .get(&(Stage::Prefill, f.endpoints[rank].clone()))
+                .map_or(0, |l| l.prefill_work)
+        };
+        assert_eq!(work(0), 100 * 10000 + 100 * 10100);
+        assert_eq!(work(1), 800 * 800);
+        let (pick, leg) = admit("fresh", 1024, true);
+        assert_eq!(pick.prefill.worker_index, 1); // more uncached tokens, less work
+        drop(leg);
+        b.finish_prefill();
+        b.finish_prefill();
+        assert_eq!(work(0), 100 * 10000);
+        drop((a, b, c));
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn intra_engine_prefill_only_moves_known_admissible_new_legs() {
+        let mut f = Fleet::new(2, 4);
+        for (rank, (pending, work, n)) in [
+            (100, 900_000, 1),
+            (150, 50_000, 8),
+            (190, 100_000, 1),
+            (500, 300_000, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            f.set(0, rank, pending, n);
+            f.set(1, rank, 900, 1);
+            let key = (Stage::Prefill, f.endpoints[rank].clone());
+            f.loads.get_mut(&key).unwrap().prefill_work = work;
+        }
+        let parse = |switch: &str| {
+            AffinityConfig::from_env(
+                |key| match key {
+                    MODE_ENV => Some("prefer".into()),
+                    SCOPE_ENV => Some("engine_rank".into()),
+                    "VLLM_ROUTER_PD_INTRA_ENGINE_BALANCE" => Some(switch.into()),
+                    _ => None,
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let mut on = parse("1");
+        assert_eq!(f.at(&f.pick(None, parse("0"), Some(100)).unwrap()), (0, 0));
+        assert_eq!(f.at(&f.pick(None, on, None).unwrap()), (0, 0));
+        assert_eq!(f.at(&f.pick(Some("new"), on, Some(100)).unwrap()), (0, 1));
+        f.bind("bound", 0, 2, Some(1000));
+        assert_eq!(
+            f.at(&f.pick(Some("bound"), on, Some(1100)).unwrap()),
+            (0, 2)
+        );
+        on.max_pending_prefill_tokens = Some(150);
+        assert_eq!(f.at(&f.pick(None, on, Some(100)).unwrap()), (0, 0));
+    }
+
+    #[test]
+    fn intra_engine_migration_keeps_mooncake_credit_and_respects_two_to_one() {
+        for (high, low, expected) in [(200, 100, 0), (201, 100, 1), (1, 0, 1), (0, 0, 0)] {
+            let mut f = Fleet::new(2, 2);
+            let mut cfg = config(AffinityMode::Balanced);
+            cfg.scope = Scope::EngineRank;
+            cfg.intra_engine = true;
+            f.bind("s", 0, 0, Some(10_000));
+            for (i, work) in [high, low].into_iter().enumerate() {
+                let key = (Stage::Prefill, f.endpoints[i].clone());
+                f.loads.entry(key).or_default().prefill_work = work;
+            }
+            let pick = f.pick(Some("s"), cfg, Some(10_128)).unwrap();
+            assert_eq!(f.at(&pick), (0, expected));
+            assert_eq!(f.bound("s"), Some((0, expected)));
+            assert_eq!(pick.new_prefill_tokens, Some(128));
+            assert_eq!(pick.prefill_work, 128 * 10_128);
+            assert_eq!(pick.credited_prefix_tokens, Some(10_000));
+        }
     }
 }

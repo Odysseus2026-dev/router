@@ -199,6 +199,7 @@ fn provisional_decode(
         endpoint,
         score: None,
         new_prefill_tokens: None,
+        prefill_work: 0,
         affinity_outcome: None,
         affinity: None,
     })
@@ -283,6 +284,18 @@ pub(super) fn select_decode_stage_kv(
             .collect();
         let balanced = super::pd_decode_kvbal::balance(balance, loads, &candidates, &base);
         let (picked, outcome) = balanced.pick(strict, |ranks| kv.pick_decode(ranks))?;
+        let (picked, outcome) = if balance.intra_engine {
+            balanced.refine_rank(
+                picked,
+                outcome,
+                &balance.graph_sizes,
+                loads,
+                &candidates,
+                prefix,
+            )
+        } else {
+            (picked, outcome)
+        };
         let worker_index = decode_indices[picked];
         balanced.publish(outcome, &candidates[picked]);
         crate::metrics::RouterMetrics::record_prefix_routing_decision(
@@ -308,6 +321,7 @@ pub(super) fn select_decode_stage_kv(
             endpoint: candidates[picked].clone(),
             score: Some(balanced.costs[picked]),
             new_prefill_tokens: None,
+            prefill_work: 0,
             affinity_outcome: None,
             affinity: None,
         });
@@ -353,6 +367,7 @@ pub(super) fn select_decode_stage_kv(
             endpoint: decode_endpoints[worker_index].clone(),
             score: Some(costs[picked]),
             new_prefill_tokens: None,
+            prefill_work: 0,
             affinity_outcome: None,
             affinity: None,
         });
@@ -512,6 +527,7 @@ fn select_stage(
                     endpoint: endpoints[selected_indices[picked]].clone(),
                     score: Some(costs[picked]),
                     new_prefill_tokens: Some(new_tokens),
+                    prefill_work: 0,
                     credited_prefix_tokens: Some(
                         tokens
                             .iter()
@@ -646,6 +662,7 @@ fn select_stage(
             Stage::Decode => (worker.load() + 1) as f64,
         }),
         new_prefill_tokens: selected_tokens,
+        prefill_work: 0,
         affinity_outcome,
         affinity: affinity_binding,
     })
@@ -1001,6 +1018,7 @@ impl PdRouterBase {
         context: &PdRequestContext<'_>,
         prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
         request_blocks: u64,
+        prompt_tokens: Option<u64>,
         long: Option<&super::pd_decode_bucket::LongRequest>,
         balance: Option<&super::pd_decode_kvbal::KvBalanceRequest>,
     ) -> Option<StageDecision> {
@@ -1008,7 +1026,7 @@ impl PdRouterBase {
         // [jwmc2.3] Charge the prompt blocks whenever they are known (prefix
         // awareness may be off at runtime; the long placement checks KV room).
         let blocks = prefix.map_or(request_blocks, |prefix| prefix.request_blocks);
-        let decision = attempt.commit_decode(blocks, |loads| {
+        let decision = attempt.commit_decode(blocks, prompt_tokens, |loads| {
             if let Some(kv) =
                 kv_aware_ops(decode_policy.as_ref()).filter(|kv| kv.session_affinity_enabled())
             {
@@ -3371,7 +3389,7 @@ mod admission_tests {
 
     fn commit(attempt: &PdAttempt, d: &[Arc<dyn Worker>]) -> Option<StageDecision> {
         let policy = KvAwarePolicy::default();
-        attempt.commit_decode(0, |loads| {
+        attempt.commit_decode(0, None, |loads| {
             select_decode_stage(loads, d, &policy, &context(), None)
         })
     }
@@ -3506,7 +3524,7 @@ mod admission_tests {
             let (_, attempt) = admit_deferred(&manager, &pool("p", 1), &d);
             attempt.finish_prefill();
             let decision = attempt
-                .commit_decode(prefix.request_blocks, |loads| {
+                .commit_decode(prefix.request_blocks, Some(633), |loads| {
                     select_decode_stage(loads, &d, &policy, &context(), Some(prefix))
                 })
                 .unwrap();
@@ -3516,6 +3534,14 @@ mod admission_tests {
         let (first, held) = commit_with(&scores(vec![(1, 8)]));
         assert_eq!((first.endpoint.clone(), first.score), (ep(1), Some(2.0)));
         assert_eq!(sample(&manager, Stage::Decode, &ep(1)).decode_blocks, 10);
+        let pending = sample(&manager, Stage::Decode, &ep(1));
+        assert_eq!(
+            (
+                pending.decode_prompt_tokens,
+                pending.measured_decode_requests
+            ),
+            (633, 1)
+        );
         // d1 now carries 10 active blocks: 10 + 10 - 8 = 12 > 10 elsewhere.
         let (second, _held2) = commit_with(&scores(vec![(1, 8)]));
         assert_ne!(second.endpoint, ep(1));
@@ -3526,6 +3552,17 @@ mod admission_tests {
         assert!(
             third.endpoint == ep(1)
                 || sample(&manager, Stage::Decode, &third.endpoint).decode_blocks == 10
+        );
+        held.begin_decode();
+        assert_eq!(
+            sample(&manager, Stage::Decode, &ep(1)).decode_prompt_tokens,
+            if third.endpoint == ep(1) { 1266 } else { 633 }
+        );
+        held.finish_decode();
+        held.finish_decode();
+        assert_eq!(
+            sample(&manager, Stage::Decode, &ep(1)).decode_prompt_tokens,
+            if third.endpoint == ep(1) { 633 } else { 0 }
         );
         drop(held);
         assert_eq!(
@@ -3566,7 +3603,7 @@ mod admission_tests {
                 let (_, attempt) = manager.admit_deferred(deferred).unwrap();
                 attempt.finish_prefill();
                 attempt
-                    .commit_decode(0, |loads| {
+                    .commit_decode(0, None, |loads| {
                         select_decode_stage(loads, &d, &policy, &context(), None)
                     })
                     .expect("the commitment should land")

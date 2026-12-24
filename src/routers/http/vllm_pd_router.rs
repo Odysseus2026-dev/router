@@ -1604,6 +1604,12 @@ impl VllmPDRouter {
                             context,
                             prefix.as_ref().map(|(_, _, scores)| scores),
                             request_blocks,
+                            tokens
+                                .as_ref()
+                                .filter(|_| {
+                                    params.as_ref().is_some_and(|p| p.kv_balance.intra_engine)
+                                })
+                                .map(|ids| ids.len() as u64),
                             long.as_ref(),
                             balance.as_ref(),
                         )
@@ -3370,6 +3376,12 @@ impl VllmPDRouter {
             kv_connector,
             mooncake_decode_after_prefill,
         )?;
+        if super::pd_intra_engine::enabled(|name| std::env::var(name).ok())? {
+            let graphs = pd_tuning.as_ref().map(|t| t.params().kv_balance.graph_sizes);
+            warn!(
+                "Intra-engine DP balancing enabled for EngineRank prefill and KV-balanced decode; decode graph request sizes: {graphs:?}"
+            );
+        }
         if matches!(kv_connector, KvConnector::Mooncake) {
             warn!(
                 "Mooncake P/D dispatch: sequential, decode chosen {} ({MOONCAKE_DECODE_AFTER_PREFILL_ENV}={})",

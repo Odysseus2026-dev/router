@@ -64,10 +64,15 @@ pub(super) enum Stage {
     Decode,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct PdLoadSample {
     pub prefill_requests: usize,
     pub active_prefill_tokens: u64,
+    /// Sum of per-leg uncached tokens times the full prompt length.
+    pub prefill_work: u128,
+    /// Unrounded prompt lengths for pending and active D legs.
+    pub decode_prompt_tokens: u64,
+    pub measured_decode_requests: usize,
     pub unknown_prefill_requests: usize,
     pub pending_decode_requests: usize,
     pub active_decode_requests: usize,
@@ -76,7 +81,40 @@ pub struct PdLoadSample {
     pub decode_blocks: u64,
 }
 
+// Preserve the existing admission trace format when the extra accounting
+// is inactive. Non-zero charges remain visible in diagnostics.
+impl std::fmt::Debug for PdLoadSample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("PdLoadSample");
+        s.field("prefill_requests", &self.prefill_requests)
+            .field("active_prefill_tokens", &self.active_prefill_tokens)
+            .field("unknown_prefill_requests", &self.unknown_prefill_requests)
+            .field("pending_decode_requests", &self.pending_decode_requests)
+            .field("active_decode_requests", &self.active_decode_requests)
+            .field("decode_blocks", &self.decode_blocks);
+        if self.prefill_work != 0 {
+            s.field("prefill_work", &self.prefill_work);
+        }
+        if self.measured_decode_requests != 0 || self.decode_prompt_tokens != 0 {
+            s.field("decode_prompt_tokens", &self.decode_prompt_tokens)
+                .field("measured_decode_requests", &self.measured_decode_requests);
+        }
+        s.finish()
+    }
+}
+
 impl PdLoadSample {
+    fn charge_prefill(&mut self, prefill: &StageDecision) -> u128 {
+        self.prefill_requests += 1;
+        let Some(uncached) = prefill.new_prefill_tokens else {
+            self.unknown_prefill_requests += 1;
+            return 0;
+        };
+        self.active_prefill_tokens += uncached;
+        self.prefill_work += prefill.prefill_work;
+        prefill.prefill_work
+    }
+
     fn publish(self, stage: Stage, endpoint: &PdEndpoint) {
         let rank = endpoint
             .dp_rank
@@ -128,6 +166,9 @@ impl PdLoadSample {
     fn idle(self) -> bool {
         self.prefill_requests == 0
             && self.active_prefill_tokens == 0
+            && self.prefill_work == 0
+            && self.decode_prompt_tokens == 0
+            && self.measured_decode_requests == 0
             && self.unknown_prefill_requests == 0
             && self.pending_decode_requests == 0
             && self.active_decode_requests == 0
@@ -181,6 +222,8 @@ pub struct StageDecision {
     pub score: Option<f64>,
     /// Immutable token work charged to this attempt after KV credit.
     pub new_prefill_tokens: Option<u64>,
+    /// Immutable per-leg estimate for intra-engine affinity only.
+    pub prefill_work: u128,
     /// How session affinity shaped this stage's choice: bind / sticky_hit /
     /// no_session / capacity_bypass, set only while the switch is on.
     pub affinity_outcome: Option<&'static str>,
@@ -220,12 +263,7 @@ impl PdLoadManager {
         let p = loads
             .entry((Stage::Prefill, prefill.endpoint.clone()))
             .or_default();
-        p.prefill_requests += 1;
-        if let Some(tokens) = prefill.new_prefill_tokens {
-            p.active_prefill_tokens += tokens;
-        } else {
-            p.unknown_prefill_requests += 1;
-        }
+        let prefill_work = p.charge_prefill(prefill);
         p.publish(Stage::Prefill, &prefill.endpoint);
         let d = loads
             .entry((Stage::Decode, decode.endpoint.clone()))
@@ -235,6 +273,7 @@ impl PdLoadManager {
         let attempt = self.new_attempt(
             selection.prefill.endpoint.clone(),
             selection.prefill.new_prefill_tokens,
+            prefill_work,
             Some((
                 selection.decode.endpoint.clone(),
                 selection.decode.affinity.clone(),
@@ -262,12 +301,7 @@ impl PdLoadManager {
         let p = loads
             .entry((Stage::Prefill, prefill.endpoint.clone()))
             .or_default();
-        p.prefill_requests += 1;
-        if let Some(tokens) = prefill.new_prefill_tokens {
-            p.active_prefill_tokens += tokens;
-        } else {
-            p.unknown_prefill_requests += 1;
-        }
+        let prefill_work = p.charge_prefill(prefill);
         p.publish(Stage::Prefill, &prefill.endpoint);
         if let Some(record) = &selection.decode.affinity {
             record.release_ref();
@@ -275,6 +309,7 @@ impl PdLoadManager {
         let attempt = self.new_attempt(
             selection.prefill.endpoint.clone(),
             selection.prefill.new_prefill_tokens,
+            prefill_work,
             None,
         );
         Some((selection, attempt))
@@ -284,6 +319,7 @@ impl PdLoadManager {
         &self,
         prefill: PdEndpoint,
         prefill_tokens: Option<u64>,
+        prefill_work: u128,
         decode: Option<(PdEndpoint, Option<Arc<AffinityRecord>>)>,
     ) -> PdAttempt {
         let now = std::time::Instant::now();
@@ -298,6 +334,7 @@ impl PdLoadManager {
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
             prefill_tokens,
+            prefill_work,
             state: Mutex::new(AttemptState {
                 prefill: true,
                 decode: decode_state,
@@ -305,6 +342,7 @@ impl PdLoadManager {
                 affinity,
                 pending_since: now,
                 decode_blocks: 0,
+                decode_prompt_tokens: None,
                 prefix_lease: None,
                 leg_lease: None,
             }),
@@ -334,7 +372,7 @@ impl PdLoadManager {
             d.pending_decode_requests += 1;
             d.publish(Stage::Decode, &decode);
         }
-        let attempt = self.new_attempt(prefill, None, Some((decode, None)));
+        let attempt = self.new_attempt(prefill, None, 0, Some((decode, None)));
         attempt.attach_workers(prefill_worker, decode_worker);
         attempt
     }
@@ -362,6 +400,7 @@ struct AttemptState {
     pending_since: std::time::Instant,
     /// [jwmc2.2] Prompt blocks charged to the Decode endpoint.
     decode_blocks: u64,
+    decode_prompt_tokens: Option<u64>,
     /// [jwmc2.2] Lease on the D rank's prefix record, held while D runs.
     prefix_lease: Option<super::pd_decode_prefix::DecodePrefixLease>,
     /// [jwmc2.3] The leg's prompt length on its D engine, held while D runs.
@@ -375,6 +414,7 @@ struct AttemptInner {
     prefill_worker: Mutex<Option<Arc<dyn Worker>>>,
     decode_worker: Mutex<Option<Arc<dyn Worker>>>,
     prefill_tokens: Option<u64>,
+    prefill_work: u128,
     state: Mutex<AttemptState>,
 }
 
@@ -388,6 +428,7 @@ impl AttemptInner {
         let key = (Stage::Prefill, self.prefill.clone());
         if let Some(load) = loads.get_mut(&key) {
             load.prefill_requests -= 1;
+            load.prefill_work -= self.prefill_work;
             if let Some(tokens) = self.prefill_tokens {
                 load.active_prefill_tokens -= tokens;
             } else {
@@ -448,6 +489,10 @@ impl AttemptInner {
                 DecodeState::Unbound | DecodeState::Finished => unreachable!(),
             }
             load.decode_blocks -= state.decode_blocks;
+            if let Some(tokens) = state.decode_prompt_tokens {
+                load.decode_prompt_tokens -= tokens;
+                load.measured_decode_requests -= 1;
+            }
             load.publish(Stage::Decode, &endpoint);
             if load.idle() {
                 loads.remove(&key);
@@ -565,6 +610,7 @@ impl PdAttempt {
     pub(super) fn commit_decode(
         &self,
         decode_blocks: u64,
+        prompt_tokens: Option<u64>,
         select: impl FnOnce(&Loads) -> Option<StageDecision>,
     ) -> Option<StageDecision> {
         let inner = &self.0;
@@ -579,6 +625,11 @@ impl PdAttempt {
             .or_default();
         d.pending_decode_requests += 1;
         d.decode_blocks += decode_blocks;
+        if let Some(tokens) = prompt_tokens {
+            d.decode_prompt_tokens += tokens;
+            d.measured_decode_requests += 1;
+        }
+        state.decode_prompt_tokens = prompt_tokens;
         d.publish(Stage::Decode, &decision.endpoint);
         state.decode_blocks = decode_blocks;
         state.decode_endpoint = Some(decision.endpoint.clone());

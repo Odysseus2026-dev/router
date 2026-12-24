@@ -206,7 +206,13 @@ impl PdTuningParams {
             }
         }
         KvBalanceParams::env_body(&env, &mut body)?;
-        Self::default()
+        let mut initial = Self::default();
+        initial.kv_balance.intra_engine = super::pd_intra_engine::enabled(&env)?;
+        if initial.kv_balance.intra_engine {
+            initial.kv_balance.graph_sizes =
+                super::pd_intra_engine::graph_sizes(env(super::pd_intra_engine::GRAPH_ENV))?;
+        }
+        initial
             .updated(&Value::Object(body))
             .map(|(params, _)| params)
             .map_err(|error| format!("PD tuning environment: {error}"))

@@ -109,6 +109,11 @@ impl RankRef {
 /// The KV balance values (part of the runtime PD tuning).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KvBalanceParams {
+    /// Startup-only, independent of the live KV tuning keys.
+    #[serde(skip)]
+    pub intra_engine: bool,
+    #[serde(skip)]
+    pub graph_sizes: std::sync::Arc<[usize]>,
     #[serde(rename = "kv_balance")]
     pub enabled: bool,
     /// Weight of a rank's excess over its engine's (lockstep group's) mean.
@@ -133,6 +138,8 @@ impl Default for KvBalanceParams {
     fn default() -> Self {
         Self {
             enabled: false,
+            intra_engine: false,
+            graph_sizes: Default::default(),
             alpha: DEFAULT_ALPHA,
             beta: DEFAULT_BETA,
             output_tokens: 0,
@@ -260,6 +267,8 @@ impl KvBalanceParams {
 /// The KV balance inputs of one D choice; exists only while it is on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KvBalanceRequest {
+    pub intra_engine: bool,
+    pub graph_sizes: std::sync::Arc<[usize]>,
     pub alpha: f64,
     pub beta: f64,
     pub block_size: u64,
@@ -282,6 +291,8 @@ impl KvBalanceRequest {
         default_capacity_tokens: Option<u64>,
     ) -> Option<Self> {
         params.enabled.then(|| Self {
+            intra_engine: params.intra_engine,
+            graph_sizes: params.graph_sizes.clone(),
             alpha: params.alpha,
             beta: params.beta,
             block_size: block_size.max(1),
@@ -478,8 +489,103 @@ impl Balanced {
             let ranks: Vec<usize> = fitting.iter().map(|&i| milli(self.costs[i])).collect();
             (fitting[pick_decode(&ranks)?], false)
         };
-        let base_min = self.base.iter().map(|b| milli(*b)).min()?;
-        let outcome = if all_full {
+        Some((picked, self.outcome(picked, all_full)))
+    }
+
+    /// Refine only the engine selected by KV balance. Never sacrifice an
+    /// estimated prefix hit or displace the least-overflow fallback.
+    pub(super) fn refine_rank(
+        &self,
+        picked: usize,
+        outcome: Outcome,
+        graph_sizes: &[usize],
+        loads: &Loads,
+        candidates: &[PdEndpoint],
+        prefix: Option<&super::pd_decode_prefix::DecodePrefixScores>,
+    ) -> (usize, Outcome) {
+        let original = &candidates[picked];
+        if !self.fits[picked] || original.dp_rank.is_none() {
+            return (picked, outcome);
+        }
+        let overlap = |ep: &PdEndpoint| {
+            prefix
+                .and_then(|p| p.overlap_blocks.get(ep))
+                .copied()
+                .unwrap_or(0)
+        };
+        let credited = overlap(original);
+        let load = |ep: &PdEndpoint| {
+            loads
+                .get(&(Stage::Decode, ep.clone()))
+                .copied()
+                .unwrap_or_default()
+        };
+        let current = load(original);
+        if current.measured_decode_requests != current.occupancy(Stage::Decode) {
+            return (picked, outcome);
+        }
+        // Include siblings outside the candidate set. They still participate
+        // in the engine's common graph. A rank below the current peak can
+        // accept a request without raising it.
+        let peak = if graph_sizes.is_empty() {
+            0
+        } else {
+            loads
+                .iter()
+                .filter(|((stage, ep), _)| {
+                    *stage == Stage::Decode && ep.http_url == original.http_url
+                })
+                .map(|(_, l)| l.occupancy(Stage::Decode))
+                .max()
+                .unwrap_or(0)
+        };
+        let score = |n: usize, prompt_tokens: u64| {
+            let tier =
+                super::pd_intra_engine::graph_tier(graph_sizes, peak.max(n.saturating_add(1)));
+            // The incoming length is common to all siblings. Compare the
+            // sum of their live prompt lengths, including cached tokens.
+            (tier, prompt_tokens)
+        };
+        let mut chosen = picked;
+        let mut best = score(
+            current.measured_decode_requests,
+            current.decode_prompt_tokens,
+        );
+        for (i, ep) in candidates.iter().enumerate() {
+            if i == picked
+                || ep.http_url != original.http_url
+                || ep.dp_rank.is_none()
+                || !self.fits[i]
+                || overlap(ep) < credited
+            {
+                continue;
+            }
+            let sample = load(ep);
+            if sample.measured_decode_requests != sample.occupancy(Stage::Decode) {
+                continue;
+            }
+            let value = score(sample.measured_decode_requests, sample.decode_prompt_tokens);
+            if value < best {
+                chosen = i;
+                best = value;
+            }
+        }
+        if chosen == picked {
+            return (picked, outcome);
+        }
+        metrics::counter!("vllm_router_pd_intra_engine_moves_total", "stage" => "decode")
+            .increment(1);
+        (chosen, self.outcome(chosen, false))
+    }
+
+    fn outcome(&self, picked: usize, all_full: bool) -> Outcome {
+        let base_min = self
+            .base
+            .iter()
+            .map(|b| milli(*b))
+            .min()
+            .expect("nonempty candidates");
+        if all_full {
             Outcome::AllFull
         } else if milli(self.base[picked]) == base_min {
             Outcome::Kept
@@ -490,8 +596,7 @@ impl Balanced {
             Outcome::CapacityGuard
         } else {
             Outcome::Changed
-        };
-        Some((picked, outcome))
+        }
     }
 
     /// Metrics of one balanced D choice: the outcome, and the committed KV
@@ -923,5 +1028,179 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.endpoint, ep1, "only rank 1 fits (1900 + 100 <= 2050)");
+    }
+
+    #[test]
+    fn intra_engine_decode_uses_length_within_the_shared_graph_tier() {
+        use crate::routers::http::pd_decode_bucket::PdTuningParams;
+        let workers = dep_workers(2, 4);
+        let endpoints: Vec<_> = workers
+            .iter()
+            .map(|w| PdEndpoint::for_worker(w.as_ref()))
+            .collect();
+        let pick = |counts: [usize; 4],
+                    graph: Option<&str>,
+                    credit: u64,
+                    capacity: Option<u64>,
+                    enabled: bool| {
+            let mut l = Loads::new();
+            // Ranks 0 and 1 have 100 and 120 blocks. Another engine has a
+            // shorter alternative than rank 1, but the base pick is on d0.
+            for (i, blocks) in [100, 120, 130, 180, 110, 170, 180, 210]
+                .into_iter()
+                .enumerate()
+            {
+                let n = if i < 4 { counts[i] } else { 1 };
+                let x = l.entry((Stage::Decode, endpoints[i].clone())).or_default();
+                x.active_decode_requests = n;
+                x.measured_decode_requests = n;
+                x.decode_blocks = blocks;
+                x.decode_prompt_tokens = blocks * 64;
+            }
+            let params = PdTuningParams::from_env(
+                |key| match key {
+                    ENABLE_ENV => Some("1".into()),
+                    "VLLM_ROUTER_PD_INTRA_ENGINE_BALANCE" if enabled => Some("1".into()),
+                    "VLLM_ROUTER_PD_DECODE_GRAPH_SIZES" => graph.map(str::to_owned),
+                    _ => None,
+                },
+                true,
+                1.0,
+            )
+            .unwrap();
+            let req = KvBalanceRequest::new(&params.kv_balance, 64, 20, capacity).unwrap();
+            let prefix = DecodePrefixScores {
+                request_blocks: 20,
+                overlap_blocks: [(endpoints[0].clone(), credit)].into_iter().collect(),
+                overlap_score_credit: 1.0,
+                active_request_weight: 0.0,
+            };
+            select_decode_stage_kv(
+                &l,
+                &workers,
+                &KvAwarePolicy::default(),
+                &context(),
+                Some(&prefix),
+                Some((&req, false)),
+            )
+            .unwrap()
+            .worker_index
+        };
+        let sizes = Some("26,52,103,154");
+        // Count alone would choose rank 3. Away from a boundary length wins.
+        assert_eq!(pick([51, 40, 35, 1], sizes, 0, None, true), 0);
+        assert_eq!(pick([52, 40, 35, 1], None, 0, None, true), 0);
+        assert_eq!(pick([52, 40, 35, 1], sizes, 0, None, false), 0);
+        assert_eq!(pick([52, 40, 35, 1], sizes, 0, None, true), 1);
+        assert_eq!(pick([52, 40, 35, 1], Some("26,56,103"), 0, None, true), 0);
+        assert_eq!(pick([154, 140, 135, 1], sizes, 0, None, true), 1);
+        // A sibling already needs the larger graph. No additional tier cost.
+        assert_eq!(pick([52, 53, 35, 1], sizes, 0, None, true), 0);
+        assert_eq!(pick([52; 4], sizes, 0, None, true), 0);
+        // Prefix and capacity remain hard guards, including all-full fallback.
+        assert_eq!(pick([52, 40, 35, 1], sizes, 1, None, true), 0);
+        assert_eq!(pick([52, 40, 35, 1], sizes, 0, Some(125 * 64), true), 0);
+        assert_eq!(pick([52, 40, 35, 1], sizes, 0, Some(99 * 64), true), 0);
+    }
+
+    #[test]
+    fn intra_engine_decode_prefers_shorter_unrounded_lengths() {
+        let workers = dep_workers(1, 2);
+        let mut l = Loads::new();
+        for (i, w) in workers.iter().enumerate() {
+            let x = l
+                .entry((Stage::Decode, PdEndpoint::for_worker(w.as_ref())))
+                .or_default();
+            x.active_decode_requests = 1;
+            x.pending_decode_requests = i;
+            x.measured_decode_requests = 1 + i;
+            x.decode_blocks = 20;
+            x.decode_prompt_tokens = if i == 0 { 1279 } else { 1200 };
+        }
+        let mut req = request(0.5, 0.5, 1, None);
+        req.intra_engine = true;
+        let choose = |l: &Loads| {
+            select_decode_stage_kv(
+                l,
+                &workers,
+                &KvAwarePolicy::default(),
+                &context(),
+                None,
+                Some((&req, false)),
+            )
+            .unwrap()
+            .worker_index
+        };
+        assert_eq!(choose(&l), 1);
+        l.get_mut(&(Stage::Decode, PdEndpoint::for_worker(workers[1].as_ref())))
+            .unwrap()
+            .measured_decode_requests -= 1;
+        assert_eq!(choose(&l), 0);
+    }
+
+    #[test]
+    fn intra_engine_dp4_length_replay_avoids_graph_expansion() {
+        // Cold traffic, one engine. Reuse identical arrivals and retirements
+        // while keeping 196 requests live near the 52-request boundary.
+        let workers = dep_workers(1, 4);
+        let replay = |sizes: &[usize]| {
+            let policy = KvAwarePolicy::default();
+            let mut loads = Loads::new();
+            let mut live = std::collections::VecDeque::<(PdEndpoint, u64)>::new();
+            let mut rng = StdRng::seed_from_u64(42);
+            let (mut expanded, mut peak_sum) = (0, 0u64);
+            for i in 0..2196 {
+                if live.len() == 196 {
+                    let (ep, n) = live.pop_front().unwrap();
+                    let x = loads.get_mut(&(Stage::Decode, ep)).unwrap();
+                    x.active_decode_requests -= 1;
+                    x.measured_decode_requests -= 1;
+                    x.decode_blocks -= n.div_ceil(64);
+                    x.decode_prompt_tokens -= n;
+                }
+                let n: u64 = rng.random_range(1..=160_000);
+                let blocks = n.div_ceil(64);
+                let mut req = request(0.5, 0.5, blocks, None);
+                req.intra_engine = true;
+                req.graph_sizes = sizes.into();
+                let prefix = DecodePrefixScores {
+                    request_blocks: blocks,
+                    overlap_blocks: HashMap::new(),
+                    overlap_score_credit: 1.0,
+                    active_request_weight: 0.0,
+                };
+                let d = select_decode_stage_kv(
+                    &loads,
+                    &workers,
+                    &policy,
+                    &context(),
+                    Some(&prefix),
+                    Some((&req, false)),
+                )
+                .unwrap();
+                let x = loads
+                    .entry((Stage::Decode, d.endpoint.clone()))
+                    .or_default();
+                x.active_decode_requests += 1;
+                x.measured_decode_requests += 1;
+                x.decode_blocks += blocks;
+                x.decode_prompt_tokens += n;
+                live.push_back((d.endpoint, n));
+                if i >= 196 {
+                    expanded += usize::from(loads.values().any(|l| l.active_decode_requests > 52));
+                    peak_sum += loads
+                        .values()
+                        .map(|l| l.decode_prompt_tokens)
+                        .max()
+                        .unwrap();
+                }
+            }
+            (expanded, peak_sum / 2000)
+        };
+        let lengths = replay(&[]);
+        let guarded = replay(&[1, 2, 4, 7, 13, 26, 52, 103, 154]);
+        println!("DP4 (above 52 of 2000, mean peak prompt tokens): {lengths:?} -> {guarded:?}");
+        assert!(lengths.0 > 0);
+        assert_eq!(guarded.0, 0);
     }
 }
