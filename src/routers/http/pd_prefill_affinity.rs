@@ -678,23 +678,23 @@ pub(super) fn select(
                 prompt
             }
         });
-        if local_balance {
-            let selected = least_work(owner_index, true);
-            if selected != owner_index {
-                // Sibling ranks use the same Mooncake pool. Preserve the
-                // session estimate; actual local/remote hits are known only
-                // after dispatch. Existing legs keep their original charges.
-                return Some(finish(selected, owner_charge, "session_rebound"));
+        // [PR46-FIX] The engine is decided first, exactly as without the
+        // switch (keep / balanced move / PADMIT overflow / NO_ADMISSIBLE);
+        // the intra-engine rank balance then runs only inside the engine
+        // that decision kept. Sibling ranks use the same Mooncake pool:
+        // preserve the session estimate; actual local/remote hits are known
+        // only after dispatch. Existing legs keep their original charges.
+        let keep = |outcome: &'static str| {
+            if local_balance {
+                let selected = least_work(owner_index, true);
+                if selected != owner_index {
+                    return finish(selected, owner_charge, "session_rebound");
+                }
             }
-            if rejected {
-                return no_admissible(config, || {
-                    finish(owner_index, owner_charge, "no_admissible_kept")
-                });
-            }
-            return Some(finish(owner_index, owner_charge, "session_primary"));
-        }
+            finish(owner_index, owner_charge, outcome)
+        };
         if !rejected && config.mode != AffinityMode::Balanced {
-            return Some(finish(owner_index, owner_charge, "session_primary"));
+            return Some(keep("session_primary"));
         }
         // The alternative: power-of-two over the admitted other units.
         let alternative = match scope {
@@ -730,7 +730,14 @@ pub(super) fn select(
                 leg_tokens = ?leg,
                 "P affinity: session moved to another P unit (rebound)"
             );
-            finish(alt, leg, "session_rebound")
+            // [PR46-FIX] A new placement inside the engine the move chose:
+            // the same incoming charge on every admitted sibling.
+            let chosen = if local_balance {
+                least_work(alt, false)
+            } else {
+                alt
+            };
+            finish(chosen, leg, "session_rebound")
         };
         if rejected {
             return match alternative {
@@ -740,15 +747,13 @@ pub(super) fn select(
                     unit_load(owner_index).pending,
                     unit_load(alt).pending,
                 )),
-                None => no_admissible(config, || {
-                    finish(owner_index, owner_charge, "no_admissible_kept")
-                }),
+                None => no_admissible(config, || keep("no_admissible_kept")),
             };
         }
         // Balanced (affinity.rs:44-68): each side carries what this leg would
         // prefill there; a side of unknown load never moves.
         let Some(alt) = alternative else {
-            return Some(finish(owner_index, owner_charge, "balanced_keep"));
+            return Some(keep("balanced_keep"));
         };
         let metric = |index: usize, charge: Option<u64>| match config.balanced_by {
             BalancedBy::PrefillTokens => unit_load(index)
@@ -765,8 +770,8 @@ pub(super) fn select(
             {
                 moved(alt, "balanced", Some(a), Some(b))
             }
-            (Some(_), Some(_)) => finish(owner_index, owner_charge, "balanced_keep"),
-            _ => finish(owner_index, owner_charge, "balanced_unknown"),
+            (Some(_), Some(_)) => keep("balanced_keep"),
+            _ => keep("balanced_unknown"),
         });
     }
 
@@ -1885,4 +1890,212 @@ mod tests {
             assert_eq!(pick.credited_prefix_tokens, Some(10_000));
         }
     }
+
+    /// [PR46-FIX 12-24] Seeded replay of the P choice over random fleets, bindings and affinity / PADMIT
+    /// settings (only fields that exist before PR 46). The digest was produced by this same test on the
+    /// unpatched c8f629fa; with the intra-engine switch off (default) the patched choice must be identical.
+    fn affinity_replay_digest() -> (usize, u64) {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(20261224);
+        let mut out: Vec<u64> = Vec::new();
+        for _round in 0..400 {
+            let engines = rng.random_range(1..4usize);
+            let ranks = rng.random_range(1..5usize);
+            let mut f = Fleet::new(engines, ranks);
+            for e in 0..engines {
+                for r in 0..ranks {
+                    if rng.random_bool(0.8) {
+                        let pending = rng.random_range(0..400_000u64);
+                        let legs = rng.random_range(0..6usize);
+                        f.set(e, r, pending, legs);
+                    }
+                    if rng.random_bool(0.05) {
+                        f.unknown(e, r);
+                    }
+                }
+            }
+            let mode = [AffinityMode::Prefer, AffinityMode::Balanced][rng.random_range(0..2usize)];
+            let mut cfg = config(mode);
+            cfg.scope = [Scope::Engine, Scope::Rank, Scope::EngineRank][rng.random_range(0..3usize)];
+            cfg.load_factor = [1.5, 4.0, 8.0][rng.random_range(0..3usize)];
+            cfg.max_pending_prefill_tokens = if rng.random_bool(0.5) {
+                Some([120_000u64, 200_000, 400_000][rng.random_range(0..3usize)])
+            } else {
+                None
+            };
+            cfg.no_admissible = if rng.random_bool(0.8) {
+                NoAdmissible::Keep
+            } else {
+                NoAdmissible::Reject
+            };
+            for _k in 0..4 {
+                let session = format!("s{}", rng.random_range(0..3u32));
+                if rng.random_bool(0.5) {
+                    let e = rng.random_range(0..engines);
+                    let r = rng.random_range(0..ranks);
+                    let prompt = if rng.random_bool(0.8) {
+                        Some(rng.random_range(1000..90_000u64))
+                    } else {
+                        None
+                    };
+                    f.bind(&session, e, r, prompt);
+                }
+                let leg = if rng.random_bool(0.9) {
+                    Some(rng.random_range(1000..100_000u64))
+                } else {
+                    None
+                };
+                let sess = if rng.random_bool(0.9) {
+                    Some(session.as_str())
+                } else {
+                    None
+                };
+                let seed = rng.random::<u64>();
+                match f.pick_seeded(sess, cfg, leg, seed) {
+                    Some(d) => {
+                        out.push(d.worker_index as u64);
+                        out.push(d.new_prefill_tokens.unwrap_or(u64::MAX));
+                        out.push(u64::from(d.fallback_reason.is_some()));
+                    }
+                    None => out.push(u64::MAX - 1),
+                }
+                if let Some(s) = sess {
+                    out.push(f.bound(s).map_or(u64::MAX, |(e, r)| (e * 16 + r) as u64));
+                }
+            }
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for x in &out {
+            for b in x.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        (out.len(), h)
+    }
+
+    #[test]
+    fn affinity_seeded_replay_golden() {
+        let (n, h) = affinity_replay_digest();
+        println!("AFFINITY_REPLAY values {n} digest {h:016x}");
+        if let Ok(want) = std::env::var("AFFINITY_REPLAY_GOLDEN") {
+            assert_eq!(format!("{h:016x}"), want);
+        }
+    }
+
+    /// [PR46-FIX] Sets the PR 46 work ledger of (engine, rank).
+    fn set_work(f: &mut Fleet, engine: usize, rank: usize, work: u128) {
+        let key = (Stage::Prefill, f.endpoints[f.index(engine, rank)].clone());
+        f.loads.entry(key).or_default().prefill_work = work;
+    }
+
+    #[test]
+    fn intra_engine_fix_padmit_overflow_still_leaves_the_engine() {
+        // Owner engine over the PADMIT cap on every rank: the bound session
+        // overflows to the other engine with the switch on too; the switch
+        // then only picks the rank inside that engine (admitted siblings).
+        for on in [false, true] {
+            let mut f = Fleet::new(2, 2);
+            f.set(0, 0, 500, 1);
+            f.set(0, 1, 400, 1);
+            f.set(1, 0, 10, 1);
+            f.set(1, 1, 20, 1);
+            set_work(&mut f, 1, 0, 100);
+            set_work(&mut f, 1, 1, 50);
+            for mode in [AffinityMode::Prefer, AffinityMode::Balanced] {
+                let mut cfg = config(mode);
+                cfg.scope = Scope::EngineRank;
+                cfg.load_factor = 8.0;
+                cfg.max_pending_prefill_tokens = Some(300);
+                cfg.intra_engine = on;
+                f.bind("s", 0, 0, Some(1000));
+                let pick = f.pick(Some("s"), cfg, Some(1100)).unwrap();
+                let want = if on { (1, 1) } else { (1, 0) };
+                assert_eq!(f.at(&pick), want, "on={on} mode={mode:?}");
+                assert_eq!(f.bound("s"), Some(want));
+                assert_eq!(pick.new_prefill_tokens, Some(1100));
+                // A sibling over the cap is never chosen inside the new engine.
+                let mut g = Fleet::new(2, 2);
+                g.set(0, 0, 500, 1);
+                g.set(0, 1, 400, 1);
+                g.set(1, 0, 10, 1);
+                g.set(1, 1, 300, 1);
+                set_work(&mut g, 1, 0, 100);
+                set_work(&mut g, 1, 1, 0);
+                g.bind("s", 0, 0, Some(1000));
+                assert_eq!(g.at(&g.pick(Some("s"), cfg, Some(1100)).unwrap()), (1, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn intra_engine_fix_balanced_move_still_leaves_the_engine() {
+        // SGLBAL LF8: owner 2.0M pending vs an idle engine -> the balanced
+        // cross-engine move happens with the switch on (PR 46 as posted
+        // returned early and kept the session on its owner).
+        for on in [false, true] {
+            let mut f = Fleet::new(2, 2);
+            f.set(0, 0, 2_000_000, 4);
+            f.set(0, 1, 2_000_000, 4);
+            f.set(1, 0, 0, 0);
+            f.set(1, 1, 0, 0);
+            set_work(&mut f, 0, 0, 10);
+            set_work(&mut f, 0, 1, 1000);
+            let mut cfg = config(AffinityMode::Balanced);
+            cfg.scope = Scope::EngineRank;
+            cfg.load_factor = 8.0;
+            cfg.intra_engine = on;
+            f.bind("s", 0, 0, Some(9000));
+            let pick = f.pick(Some("s"), cfg, Some(10_000)).unwrap();
+            assert_eq!(f.at(&pick).0, 1, "on={on}");
+            assert_eq!(f.bound("s").unwrap().0, 1);
+            assert_eq!(pick.new_prefill_tokens, Some(10_000));
+            assert_eq!(pick.fallback_reason, Some("prefill_affinity_rebound"));
+        }
+    }
+
+    #[test]
+    fn intra_engine_fix_rank_balance_inside_the_kept_engine() {
+        // The policy keeps the owner's engine (Prefer: session_primary;
+        // Balanced: balanced_keep); the switch then moves the leg to the
+        // lighter sibling at > 2:1 work, with the session estimate kept.
+        for mode in [AffinityMode::Prefer, AffinityMode::Balanced] {
+            for on in [false, true] {
+                let mut f = Fleet::new(2, 2);
+                f.set(0, 0, 5000, 2);
+                f.set(0, 1, 1000, 1);
+                f.set(1, 0, 4000, 1);
+                f.set(1, 1, 4000, 1);
+                set_work(&mut f, 0, 0, 300);
+                set_work(&mut f, 0, 1, 100);
+                set_work(&mut f, 1, 0, 50);
+                set_work(&mut f, 1, 1, 50);
+                let mut cfg = config(mode);
+                cfg.scope = Scope::EngineRank;
+                cfg.load_factor = 8.0;
+                cfg.intra_engine = on;
+                f.bind("s", 0, 0, Some(9000));
+                let pick = f.pick(Some("s"), cfg, Some(10_000)).unwrap();
+                let want = if on { (0, 1) } else { (0, 0) };
+                assert_eq!(f.at(&pick), want, "on={on} mode={mode:?}");
+                assert_eq!(f.bound("s"), Some(want));
+                assert_eq!(pick.new_prefill_tokens, Some(1000));
+                // Exactly 2:1 stays.
+                set_work(&mut f, 0, 0, 200);
+                f.bind("s", 0, 0, Some(9000));
+                assert_eq!(f.at(&f.pick(Some("s"), cfg, Some(10_000)).unwrap()), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn intra_engine_fix_switch_off_matches_unpatched_replay() {
+        assert!(!config(AffinityMode::Balanced).intra_engine);
+        let (n, h) = affinity_replay_digest();
+        println!("AFFINITY_REPLAY values {n} digest {h:016x}");
+        assert_eq!((n, format!("{h:016x}")), (GOLDEN_N, GOLDEN_H.to_owned()));
+    }
+
+    const GOLDEN_N: usize = 6165; // [PR46-FIX] affinity_seeded_replay_golden on the unpatched c8f629fa (fix/base_replay.log)
+    const GOLDEN_H: &str = "4c6a3c28eddf6810";
 }
