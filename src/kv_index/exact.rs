@@ -683,4 +683,67 @@ mod tests {
             pct(&mut lat_c, 0.99),
         );
     }
+
+    /// The radix-tree index ([`crate::kv_index::KvBlockIndexer`]) on the same
+    /// shape, for comparison (`KEYS` default 2e6: it is far larger per key).
+    #[test]
+    #[ignore]
+    fn tree_index_scale() {
+        use crate::kv_index::{KvBlockIndexer, MatchQuery, ResidencyOwner, StorageTier};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let n: usize = std::env::var("KEYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2_000_000);
+        let rss = || {
+            std::fs::read_to_string("/proc/self/statm")
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok())
+                .map_or(0, |pages| pages * 4096)
+        };
+        let hex = |v: u64| -> Arc<str> { Arc::from(format!("{v:064x}")) };
+        let before = rss();
+        let index = KvBlockIndexer::new();
+        let mut rng = StdRng::seed_from_u64(1);
+        let chain = 1344usize;
+        let mut inserted = 0;
+        let mut chains: Vec<Vec<Arc<str>>> = Vec::new();
+        let t0 = Instant::now();
+        while inserted < n {
+            let blocks: Vec<(Arc<str>, Arc<str>)> =
+                (0..chain).map(|_| (hex(rng.random()), hex(rng.random()))).collect();
+            let owner = ResidencyOwner::Worker {
+                source: Arc::from(format!("p{}", rng.random_range(0..8))),
+                dp_rank: rng.random_range(0..4),
+                incarnation: 0,
+            };
+            index.store(0, owner, StorageTier::Device, None, &blocks);
+            if chains.len() < 500 {
+                chains.push(blocks.iter().map(|(_, l)| l.clone()).collect());
+            }
+            inserted += chain;
+        }
+        let insert_s = t0.elapsed().as_secs_f64();
+        let after = rss();
+        let mut lat = Vec::new();
+        for i in 0..1000 {
+            let q = MatchQuery {
+                group_idx: 0,
+                local_hashes: chains[i % chains.len()].clone(),
+                tiers_of_interest: vec![StorageTier::Device],
+            };
+            let t = Instant::now();
+            std::hint::black_box(index.find_matches(&q));
+            lat.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "TREE_INDEX_SCALE keys={inserted} insert_s={insert_s:.1} rss_delta_mib={:.0} bytes_per_key={:.0} query_us p50={:.1} p95={:.1} p99={:.1}",
+            after.saturating_sub(before) as f64 / 1048576.0,
+            after.saturating_sub(before) as f64 / inserted as f64,
+            lat[lat.len() / 2],
+            lat[lat.len() * 95 / 100],
+            lat[lat.len() * 99 / 100]
+        );
+    }
 }
