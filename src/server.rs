@@ -248,11 +248,26 @@ async fn generate(
         .await
 }
 
-async fn inference_generate(
-    State(state): State<Arc<AppState>>,
-    headers: http::HeaderMap,
-    Json(body): Json<InferenceGenerateRequest>,
-) -> Response {
+async fn inference_generate(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let headers = request.headers().clone();
+    // [V2-WIRE] verl's binary PD frame: the router reads its header only (same body limit)
+    if crate::routers::http::pd_frame::is_frame(Some(&headers)) {
+        let body = match bytes::Bytes::from_request(request, &state).await {
+            Ok(body) => body,
+            Err(rejection) => return rejection.into_response(),
+        };
+        if let Err(response) = authorize_request(&state, &headers).await {
+            return response;
+        }
+        return state
+            .router
+            .route_inference_generate_frame(Some(&headers), body)
+            .await;
+    }
+    let body = match Json::<InferenceGenerateRequest>::from_request(request, &state).await {
+        Ok(Json(body)) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
     }
