@@ -479,6 +479,7 @@ impl PdKvState {
                 work_by_rank: HashMap::new(),
                 allow_credit: fallback_reason.is_none(),
                 fallback_reason,
+                prompt_len: super::pd_types::verl_prompt_len(request),
             };
             metrics::gauge!("vllm_router_pd_identity_verified", "worker" => base.clone())
                 .set(if input.allow_credit { 1.0 } else { 0.0 });

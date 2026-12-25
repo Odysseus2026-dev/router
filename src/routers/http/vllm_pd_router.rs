@@ -9,7 +9,9 @@ use super::pd_prefill_admit;
 use super::pd_prefill_affinity;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
-use super::pd_types::{error_chain, PDRouterError, PdAttempt, PdEndpoint, PdRequestContext};
+use super::pd_types::{
+    error_chain, request_prompt_len, PDRouterError, PdAttempt, PdEndpoint, PdRequestContext,
+};
 use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
 use super::usage_merge;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
@@ -1418,11 +1420,13 @@ impl VllmPDRouter {
     /// (`x-session-id`), the prompt's token ids (`token_ids`), and the
     /// estimated local hits on each candidate. `None` = plain kv_aware
     /// ([jwmc2.3] also when `prefix_aware` is off at runtime; the credit is
-    /// the runtime value).
+    /// the runtime value). [PD-VL] `prompt_len` ([`request_prompt_len`]) sizes
+    /// the prompt; the hashes stay on `tokens`.
     fn decode_prefix_inputs(
         &self,
         headers: Option<&HeaderMap>,
         tokens: Option<&[u64]>,
+        prompt_len: usize,
         params: Option<&PdTuningParams>,
         candidates: &[Arc<dyn Worker>],
     ) -> Option<(String, Vec<u64>, pd_decode_prefix::DecodePrefixScores)> {
@@ -1440,7 +1444,7 @@ impl VllmPDRouter {
             .iter()
             .map(|worker| PdEndpoint::for_worker(worker.as_ref()))
             .collect();
-        let mut scores = table.scores(&session, &hashes, tokens.len(), &endpoints);
+        let mut scores = table.scores(&session, &hashes, prompt_len, &endpoints);
         scores.overlap_score_credit = params.overlap_score_credit;
         Some((session, hashes, scores))
     }
@@ -1551,8 +1555,11 @@ impl VllmPDRouter {
             .pd_tuning
             .as_ref()
             .and_then(|_| Self::request_token_ids(request));
+        // [PD-VL] Lengths are the expanded prompt's (`verl.prompt_len`, else
+        // the `token_ids` count); prefix hashes stay on `token_ids`.
+        let prompt_len = request_prompt_len(request);
         let request_blocks = match (&self.pd_tuning, &tokens) {
-            (Some(tuning), Some(tokens)) => tokens.len().div_ceil(tuning.block_size()) as u64,
+            (Some(tuning), Some(_)) => prompt_len.div_ceil(tuning.block_size()) as u64,
             _ => 0,
         };
         // [KVBAL] The KV balance inputs of this choice; `None` while off.
@@ -1569,12 +1576,17 @@ impl VllmPDRouter {
             if candidates.is_empty() {
                 continue;
             }
-            let prefix =
-                self.decode_prefix_inputs(headers, tokens.as_deref(), params.as_ref(), &candidates);
+            let prefix = self.decode_prefix_inputs(
+                headers,
+                tokens.as_deref(),
+                prompt_len,
+                params.as_ref(),
+                &candidates,
+            );
             // The long-context placement applies to the live pool only (the
             // provisional fallback is a single engine).
             let long = match (&self.pd_tuning, &params, &tokens, outcome) {
-                (Some(tuning), Some(params), Some(tokens), None)
+                (Some(tuning), Some(params), Some(_), None)
                     if params.long_mode != pd_decode_bucket::LongMode::Off =>
                 {
                     Some(LongRequest {
@@ -1582,7 +1594,7 @@ impl VllmPDRouter {
                         view: tuning.engine_view(params.long_ctx_tokens),
                         params: params.clone(),
                         universe: engines.clone(),
-                        prompt_tokens: tokens.len() as u64,
+                        prompt_tokens: prompt_len as u64,
                         request_blocks,
                     })
                 }
@@ -1609,7 +1621,7 @@ impl VllmPDRouter {
                                 .filter(|_| {
                                     params.as_ref().is_some_and(|p| p.kv_balance.intra_engine)
                                 })
-                                .map(|ids| ids.len() as u64),
+                                .map(|_| prompt_len as u64),
                             long.as_ref(),
                             balance.as_ref(),
                         )
@@ -1625,8 +1637,8 @@ impl VllmPDRouter {
                 let endpoint = PdEndpoint::for_worker(worker.as_ref());
                 attempt.attach_prefix_lease(table.record(&session, &endpoint, hashes));
             }
-            if let (Some(tuning), Some(tokens)) = (&self.pd_tuning, &tokens) {
-                attempt.attach_leg_lease(tuning.record_leg(worker.base_url(), tokens.len() as u64));
+            if let (Some(tuning), Some(_)) = (&self.pd_tuning, &tokens) {
+                attempt.attach_leg_lease(tuning.record_leg(worker.base_url(), prompt_len as u64));
             }
             let outcome = outcome.unwrap_or(
                 if PdEndpoint::for_worker(worker.as_ref())
@@ -4175,6 +4187,10 @@ mod dfresh_tests;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[path = "pd_rss_tests.rs"]
 mod rss_tests;
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "pd_vl_len_tests.rs"]
+mod vl_len_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {

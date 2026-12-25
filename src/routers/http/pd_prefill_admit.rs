@@ -22,10 +22,10 @@
 //!
 //! What is counted here: sglang reads the engine-reported
 //! `num_waiting_uncached_tokens`. This router has no P-side cache view for the
-//! legacy P policies, so pending = the prompt length (`token_ids`, or the
-//! router's own token ids on `grpc://` pools) of every P leg admitted to the
-//! rank whose P response has not come back yet (queued + running prefill, no
-//! cache credit). It is charged in the existing P/D ledger as the attempt's
+//! legacy P policies, so pending = the prompt length (`verl.prompt_len`, else
+//! the router's own token ids on `grpc://` pools, else `token_ids`) of every P
+//! leg admitted to the rank whose P response has not come back yet (queued +
+//! running prefill, no cache credit). It is charged in the existing P/D ledger as the attempt's
 //! `new_prefill_tokens` (`vllm_router_pd_active_prefill_tokens`), so it is
 //! released by `finish_prefill` (P response read, or failed) and by the
 //! attempt's drop (abort / error / client gone) -- the same paths as every
@@ -66,11 +66,12 @@ pub fn cap_from_env(value: Option<&str>) -> Result<Option<u64>, String> {
     }
 }
 
-/// The prompt length the router can see: its own token ids (`grpc://`), else
-/// the request's `token_ids`. `None` when neither is present.
+/// The prompt length the router can see: verl's expanded `verl.prompt_len`
+/// ([PD-VL]: image tokens included), else its own token ids (`grpc://`), else
+/// the request's `token_ids`. `None` when none is present.
 pub fn leg_tokens(request: &serde_json::Value, router_prompts: Option<&[Vec<u32>]>) -> Option<u64> {
-    router_prompts
-        .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum())
+    super::pd_types::verl_prompt_len(request)
+        .or_else(|| router_prompts.map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum()))
         .or_else(|| {
             request
                 .get("token_ids")
@@ -284,6 +285,17 @@ mod tests {
             Some(5)
         );
         assert_eq!(leg_tokens(&serde_json::json!({"prompt": "x"}), None), None);
+    }
+
+    /// [PD-VL] verl's expanded `verl.prompt_len` is the leg's tokens (the
+    /// image tokens included), over `token_ids` and the router's own ids.
+    #[test]
+    fn vl_leg_tokens_use_the_expanded_prompt_len() {
+        let request = serde_json::json!({"token_ids": [1, 2, 3], "verl": {"prompt_len": 1027}});
+        assert_eq!(leg_tokens(&request, None), Some(1027));
+        assert_eq!(leg_tokens(&request, Some(&[vec![1, 2]])), Some(1027));
+        let zero = serde_json::json!({"token_ids": [1, 2, 3], "verl": {"prompt_len": 0}});
+        assert_eq!(leg_tokens(&zero, None), Some(3));
     }
 
     /// Off: the P choice and the ledger are exactly the policy's (unknown-size

@@ -514,6 +514,12 @@ fn select_stage(
                 let (input, tokens, _) = inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
+                // [PD-VL] The credit is on the (unexpanded) token ids; the
+                // image tokens `verl.prompt_len` adds are charged as uncached.
+                let raw_tokens: u64 = tokens.iter().map(|ids| ids.len() as u64).sum();
+                let image_tokens = input
+                    .prompt_len
+                    .map_or(0, |len| len.saturating_sub(raw_tokens));
                 let outcome = if !estimate.placement_verified {
                     "unverified_identity"
                 } else {
@@ -526,15 +532,9 @@ fn select_stage(
                     worker_index: selected_indices[picked],
                     endpoint: endpoints[selected_indices[picked]].clone(),
                     score: Some(costs[picked]),
-                    new_prefill_tokens: Some(new_tokens),
+                    new_prefill_tokens: Some(new_tokens.saturating_add(image_tokens)),
                     prefill_work: 0,
-                    credited_prefix_tokens: Some(
-                        tokens
-                            .iter()
-                            .map(|ids| ids.len() as u64)
-                            .sum::<u64>()
-                            .saturating_sub(new_tokens),
-                    ),
+                    credited_prefix_tokens: Some(raw_tokens.saturating_sub(new_tokens)),
                     fallback_reason: input
                         .fallback_reason
                         .or((!estimate.placement_verified).then_some("unverified_placement")),
@@ -630,8 +630,15 @@ fn select_stage(
             context
                 .prefill_inputs
                 .and_then(|inputs| inputs.get(worker.base_url()))
-                .and_then(|input| input.prompts.as_ref())
-                .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum())
+                .and_then(|input| {
+                    // [PD-VL] the expanded length when verl gave it
+                    let prompts = input.prompts.as_ref()?;
+                    Some(
+                        input
+                            .prompt_len
+                            .unwrap_or_else(|| prompts.iter().map(|ids| ids.len() as u64).sum()),
+                    )
+                })
         })
         .flatten();
     Some(StageDecision {
@@ -829,6 +836,7 @@ impl PdRouterBase {
                             work_by_rank: HashMap::new(),
                             allow_credit: false,
                             fallback_reason: reason,
+                            prompt_len: super::pd_types::verl_prompt_len(request),
                         },
                     )
                 })
@@ -2966,6 +2974,7 @@ mod admission_tests {
                         )]),
                         allow_credit: true,
                         fallback_reason: None,
+                        prompt_len: None,
                     },
                 )
             })
@@ -3076,6 +3085,51 @@ mod admission_tests {
             Some("unknown_prefill_backlog")
         );
         assert_eq!(selection.prefill.new_prefill_tokens, Some(33));
+        assert_eq!(selection.prefill.credited_prefix_tokens, Some(0));
+        drop((unknown, known));
+        assert!(manager.snapshot().is_empty());
+    }
+
+    /// [PD-VL] With `verl.prompt_len` (133 for 33 unexpanded ids) P is
+    /// charged the expanded prompt: kv_aware credits only the ids it can
+    /// hash (32) and charges the image tokens as uncached work (1 + 100);
+    /// the occupancy fallback charges the whole expanded prompt.
+    #[test]
+    fn vl_prompt_len_charges_the_expanded_prefill_tokens() {
+        let manager = Arc::new(PdLoadManager::default());
+        let p = pool("p", 2);
+        let d = pool("d", 2);
+        let tokens: Vec<u32> = (0..33).collect();
+        let policy = resident_prefix_policy(&p, &tokens);
+        let mut inputs = token_inputs(&p, &tokens, &policy);
+        for input in inputs.values_mut() {
+            input.prompt_len = Some(133);
+        }
+        let mut context = context();
+        context.prefill_inputs = Some(&inputs);
+        let (first, a) = manager
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context))
+            .unwrap();
+        assert_eq!(first.prefill.worker_index, 1);
+        assert_eq!(first.prefill.new_prefill_tokens, Some(101));
+        assert_eq!(first.prefill.credited_prefix_tokens, Some(32));
+        assert_eq!(
+            sample(&manager, Stage::Prefill, &first.prefill.endpoint).active_prefill_tokens,
+            101
+        );
+        drop(a);
+        // unknown in-flight work: the occupancy fallback charges 133
+        let (_, unknown) = manager
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &self::context()))
+            .unwrap();
+        let (selection, known) = manager
+            .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context))
+            .unwrap();
+        assert_eq!(
+            selection.prefill.fallback_reason,
+            Some("unknown_prefill_backlog")
+        );
+        assert_eq!(selection.prefill.new_prefill_tokens, Some(133));
         assert_eq!(selection.prefill.credited_prefix_tokens, Some(0));
         drop((unknown, known));
         assert!(manager.snapshot().is_empty());

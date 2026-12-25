@@ -250,3 +250,63 @@ async fn cut_generate_reply_fails_the_read_and_releases_decode() {
     assert!(read.is_err(), "a cut reply must not read as complete");
     assert!(router.pd_router.pd_load.snapshot().is_empty());
 }
+
+/// [PD-VL 2026-12-25] An image-bearing verl request through the server's
+/// typed body (`InferenceGenerateRequest`, `verl` kept by its flattened
+/// fields) and the router: both legs carry `verl.prompt_len` and the image
+/// payload `verl.kwargs.pd_mm` unchanged (P re-decodes the images for
+/// prefill, D for its own multimodal layout); P differs from the original
+/// only by the prefill sampling params, `stream` and `kv_transfer_params`; D
+/// is the original + `kv_transfer_params`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vl_generate_legs_keep_prompt_len_and_pd_mm() {
+    let (p, p_state) = engine("P").await;
+    let (d, d_state) = engine("D").await;
+    let router = router(&[&p], &[&d], Arc::new(ConsistentHashPolicy::new())).await;
+    *d_state.reply.lock() = Some(Reply {
+        status: 200,
+        body: verl_answer("verl_pd_output", 1000, ""),
+        cut: false,
+    });
+    let mut request = verl_request(1000);
+    let pd_mm = json!({
+        "v": 1,
+        "raw": ["iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="],
+        "transparency": [false],
+        "sha1": ["3f1c3e8f0e6d2d1e1d8b9f6a0c7f8e9d0a1b2c3d"],
+        "prompt_len": 2027,
+    });
+    request["verl"]["prompt_len"] = json!(2027);
+    request["verl"]["kwargs"]["pd_mm"] = pd_mm.clone();
+    let typed: crate::protocols::spec::InferenceGenerateRequest =
+        serde_json::from_value(request.clone()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", "sess-1".parse().unwrap());
+    let response = router
+        .route_inference_generate(Some(&headers), &typed, None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let p_leg = p_state.legs.lock().pop().unwrap();
+    let d_leg = d_state.legs.lock().pop().unwrap();
+    for (leg, role) in [(&p_leg, "P"), (&d_leg, "D")] {
+        assert_eq!(leg["verl"], request["verl"], "{role}");
+        assert_eq!(leg["verl"]["prompt_len"], 2027, "{role}");
+        assert_eq!(leg["verl"]["kwargs"]["pd_mm"], pd_mm, "{role}");
+        assert_eq!(leg["token_ids"], request["token_ids"], "{role}");
+    }
+    let mut expected_p = request.clone();
+    expected_p["sampling_params"]["max_tokens"] = json!(1);
+    expected_p["sampling_params"]["min_tokens"] = json!(1);
+    expected_p["kv_transfer_params"] = p_leg["kv_transfer_params"].clone();
+    assert_eq!(p_leg, expected_p, "P: original + prefill params");
+    let mut expected_d = request.clone();
+    expected_d["kv_transfer_params"] = d_leg["kv_transfer_params"].clone();
+    assert_eq!(d_leg, expected_d, "D: original + kv_transfer_params");
+    // the concurrent (NIXL / MoRI-IO write) P body is built the same way
+    let p_body = VllmPDRouter::prepare_prefill_request(request.clone(), "/inference/v1/generate");
+    assert_eq!(p_body["verl"], request["verl"]);
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
+}

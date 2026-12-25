@@ -178,6 +178,34 @@ impl PdLoadSample {
 
 pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
 
+/// [PD-VL 2026-12-25] verl's expanded prompt length (`verl.prompt_len`, a
+/// positive integer): the prompt as the engine prefills it, each image
+/// placeholder expanded to its image tokens. `token_ids` keep the unexpanded
+/// placeholders. `None` when absent (text requests, older verl).
+pub fn verl_prompt_len(request: &serde_json::Value) -> Option<u64> {
+    request
+        .get("verl")?
+        .get("prompt_len")?
+        .as_u64()
+        .filter(|&len| len > 0)
+}
+
+/// [PD-VL] The prompt length of length / load accounting (P pending tokens,
+/// D prompt blocks, leg leases, long-context and KV balance): `verl.prompt_len`,
+/// else the length of `token_ids` (0 without either). KV hashes keep using
+/// `token_ids`.
+pub fn request_prompt_len(request: &serde_json::Value) -> usize {
+    verl_prompt_len(request)
+        .map(|len| len as usize)
+        .or_else(|| {
+            request
+                .get("token_ids")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::len)
+        })
+        .unwrap_or(0)
+}
+
 /// Backend-effective tokens prepared outside the admission transaction.
 #[derive(Debug, Clone)]
 pub struct PdPrefillInput {
@@ -187,6 +215,10 @@ pub struct PdPrefillInput {
     pub work_by_rank: HashMap<Option<usize>, crate::policies::PrefillWorkEstimate>,
     pub allow_credit: bool,
     pub fallback_reason: Option<&'static str>,
+    /// [PD-VL] The request's `verl.prompt_len` ([`verl_prompt_len`]): the
+    /// prompt length P prefills when `prompts` (the unexpanded `token_ids`)
+    /// is shorter. Token counts use it; hashes use `prompts`.
+    pub prompt_len: Option<u64>,
 }
 
 /// Token inputs are keyed by the P base URL: each backend renders its own
@@ -750,6 +782,33 @@ mod tests {
         assert_eq!(
             error_chain(&top),
             "prefill request failed caused by: HTTP send failed caused by: connection reset"
+        );
+    }
+
+    /// [PD-VL] `verl.prompt_len` (> 0) wins; else the `token_ids` count;
+    /// else 0. A zero / non-integer `prompt_len` is ignored.
+    #[test]
+    fn vl_request_prompt_len_prefers_verl_prompt_len() {
+        let vl = serde_json::json!({"token_ids": [1, 2, 3], "verl": {"prompt_len": 1027}});
+        assert_eq!(verl_prompt_len(&vl), Some(1027));
+        assert_eq!(request_prompt_len(&vl), 1027);
+        let text = serde_json::json!({"token_ids": [1, 2, 3], "verl": {"session_id": "s"}});
+        assert_eq!(verl_prompt_len(&text), None);
+        assert_eq!(request_prompt_len(&text), 3);
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(-5),
+            serde_json::json!(12.5),
+            serde_json::json!("1027"),
+            serde_json::Value::Null,
+        ] {
+            let request = serde_json::json!({"token_ids": [1, 2, 3], "verl": {"prompt_len": bad}});
+            assert_eq!(request_prompt_len(&request), 3, "{request}");
+        }
+        assert_eq!(request_prompt_len(&serde_json::json!({"prompt": "x"})), 0);
+        assert_eq!(
+            request_prompt_len(&serde_json::json!({"verl": {"prompt_len": 9}})),
+            9
         );
     }
 }
