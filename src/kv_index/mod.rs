@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 pub mod discovery;
+pub mod exact;
 mod endpoints;
 pub mod indexer;
 pub mod subscriber;

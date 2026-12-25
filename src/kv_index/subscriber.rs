@@ -499,6 +499,13 @@ fn apply_batch(
     batch: &KVEventBatch,
     expected_block_size: Option<u32>,
 ) -> Result<(), FullAttentionBatchRejection> {
+    // [ROUTER-V2] The exact-hash index keys by the engine's own block hashes
+    // (salts / images / lookahead included), so it takes every batch, before
+    // the token-hash tree's full-attention preflight.
+    if let Some(exact) = crate::kv_index::exact::global() {
+        static GROUP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        exact.apply_batch(source_id, dp_rank, batch, *GROUP.get_or_init(crate::kv_index::exact::group_from_env));
+    }
     // Preflight the whole batch before any Store, Remove, or Clear mutation.
     if let Some(expected) = expected_block_size {
         validate_full_attention_batch(batch, expected)?;
