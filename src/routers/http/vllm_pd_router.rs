@@ -335,9 +335,10 @@ impl ExactKv {
         }))
     }
 
-    /// The request's engine block keys (`None` = no prefix identity).
-    fn keys(&self, request: &Value) -> Option<Vec<u64>> {
-        let (view, outcome) = pd_mm_layout::hash_view(request);
+    /// The request's engine block keys (`None` = no prefix identity);
+    /// [V2-WIRE] a frame request's ids are in its payload.
+    fn keys(&self, request: &Value, frame: Option<&PdFrame>) -> Option<Vec<u64>> {
+        let (view, outcome) = pd_mm_layout::hash_view_of(request, frame);
         if outcome != pd_mm_layout::LayoutOutcome::Text {
             metrics::counter!("vllm_router_pd_mm_layout_total", "outcome" => outcome.label())
                 .increment(1);
@@ -364,9 +365,10 @@ impl ExactKv {
     fn prefill_cache(
         &self,
         request: &Value,
+        frame: Option<&PdFrame>,
         workers: &[Arc<dyn Worker>],
     ) -> Option<HashMap<String, (u64, u64)>> {
-        let keys = self.keys(request)?;
+        let keys = self.keys(request, frame)?;
         let matched = self.index.match_prefix(&keys);
         let block = self.hasher.block_size() as u64;
         let store = u64::from(matched.store_blocks) * block;
@@ -489,7 +491,9 @@ fn prefill_log_view(prefill_request: &Value) -> Value {
 /// true: each image's grid + UUID; verl branch jw/pd-vl-dmeta-20261225) does not send the raw images to D: the D
 /// leg's body drops `verl.kwargs.pd_mm.raw` (the P leg keeps it; the verl D server never decodes it). Returns the
 /// base64 bytes dropped (0: not such a request, the body is untouched).
-fn strip_dmeta_pixels(body: &mut Value) -> usize {
+/// [V2-WIRE] A frame request's pixels are its payload's blobs: `frame` (the D leg's) drops them
+/// and the header's `verl_frame.mm_raw`.
+fn strip_dmeta_pixels(body: &mut Value, frame: Option<&mut PdFrame>) -> usize {
     let Some(pd_mm) = body
         .pointer_mut("/verl/kwargs/pd_mm")
         .and_then(Value::as_object_mut)
@@ -499,13 +503,14 @@ fn strip_dmeta_pixels(body: &mut Value) -> usize {
     if pd_mm.get("dmeta").and_then(Value::as_bool) != Some(true) {
         return 0;
     }
-    match pd_mm.remove("raw") {
+    let json = match pd_mm.remove("raw") {
         Some(Value::Array(images)) => images
             .iter()
             .map(|image| image.as_str().map_or(0, str::len))
             .sum(),
         _ => 0,
-    }
+    };
+    json + frame.map_or(0, |frame| frame.drop_blobs(body))
 }
 
 fn decode_response_view(request: &Value) -> Value {
@@ -1383,6 +1388,7 @@ impl VllmPDRouter {
             headers,
             forward_policy_headers,
             router_prompts,
+            None,
             |context| {
                 self.pd_router
                     .select_and_admit(prefill_workers, decode_workers, context)
@@ -1632,6 +1638,7 @@ impl VllmPDRouter {
     fn decode_prefix_inputs(
         &self,
         request: &Value,
+        frame: Option<&PdFrame>,
         headers: Option<&HeaderMap>,
         tokens: Option<&[u64]>,
         prompt_len: usize,
@@ -1651,7 +1658,7 @@ impl VllmPDRouter {
         // prompt with the images' identities; an invalid layout has no prefix
         // credit (fail closed). A text request hashes `token_ids` as before.
         let hashes = if request.get("verl").and_then(|v| v.get("mm_layout")).is_some_and(|l| !l.is_null()) {
-            let (view, outcome) = pd_mm_layout::hash_view(request);
+            let (view, outcome) = pd_mm_layout::hash_view_of(request, frame);
             metrics::counter!("vllm_router_pd_mm_layout_total", "outcome" => outcome.label())
                 .increment(1);
             let view = view?;
@@ -1684,6 +1691,7 @@ impl VllmPDRouter {
         request: &Value,
         path: &str,
         headers: Option<&HeaderMap>,
+        frame: Option<&PdFrame>,
     ) -> Option<(super::pd_types::PdSelection, PdAttempt)> {
         self.with_policy_context(
             prefill_workers,
@@ -1693,6 +1701,7 @@ impl VllmPDRouter {
             headers,
             true,
             None,
+            frame,
             |context| {
                 self.pd_router
                     .select_and_admit_deferred(prefill_workers, decode_workers, context)
@@ -1798,6 +1807,7 @@ impl VllmPDRouter {
             }
             let prefix = self.decode_prefix_inputs(
                 request,
+                frame,
                 headers,
                 tokens.as_deref(),
                 prompt_len,
@@ -1830,6 +1840,7 @@ impl VllmPDRouter {
                     headers,
                     true,
                     None,
+                    frame,
                     |context| {
                         self.pd_router.select_and_commit_decode(
                             attempt,
@@ -1903,6 +1914,8 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
         forward_policy_headers: bool,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
+        // [V2-WIRE x ROUTER-V2] a frame request's payload (its ids for the exact index)
+        frame: Option<&PdFrame>,
         admit: impl FnOnce(&PdRequestContext<'_>) -> R,
     ) -> R {
         let prefill_policy = self.policy_registry.get_prefill_policy();
@@ -1979,7 +1992,7 @@ impl VllmPDRouter {
                 cache: config
                     .cost
                     .and(self.exact_kv.as_ref())
-                    .and_then(|exact| exact.prefill_cache(request, prefill_workers))
+                    .and_then(|exact| exact.prefill_cache(request, frame, prefill_workers))
                     .map(Arc::new),
             });
         // [PADMIT] Only an admission with P candidates (not the D commit).
@@ -2338,7 +2351,7 @@ impl VllmPDRouter {
             ServiceType::Decode,
         );
         let (selection, attempt) = if defer_decode {
-            self.admit_pair_deferred(&prefill_workers, &decode_workers, request, path, headers)
+            self.admit_pair_deferred(&prefill_workers, &decode_workers, request, path, headers, None)
                 .await?
         } else {
             self.admit_pair(
@@ -3011,7 +3024,7 @@ impl VllmPDRouter {
         let response_view = decode_response_view(&original_request);
         let mut decode_request = original_request;
         // after P: a P leg the router re-sends (a refused admission) still needs the images
-        strip_dmeta_pixels(&mut decode_request);
+        strip_dmeta_pixels(&mut decode_request, frame.as_mut());
         if self.epd.is_some() {
             // D receives the prompt layout and KV, not P's EC reservations.
             if let Some(obj) = decode_request.as_object_mut() {
@@ -3418,7 +3431,7 @@ impl VllmPDRouter {
             .ok()?;
 
         let mut decode_request = original_request.clone();
-        strip_dmeta_pixels(&mut decode_request);
+        strip_dmeta_pixels(&mut decode_request, None);
         if self.epd.is_some() {
             // D receives the prompt layout and KV, not P's EC reservations.
             if let Some(obj) = decode_request.as_object_mut() {
@@ -4317,7 +4330,12 @@ impl RouterTrait for VllmPDRouter {
         let (header, frame) = match pd_frame::parse(body) {
             Ok(parsed) => parsed,
             Err(reason) => {
-                return (StatusCode::BAD_REQUEST, format!("PD frame: {reason}")).into_response()
+                // [ROUTER-V2] the answer names the segments this router reads (verl's probe)
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("PD frame [{}]: {reason}", pd_frame::FRAME_MM_IDS),
+                )
+                    .into_response();
             }
         };
         self.route_transparent_frame(
@@ -4403,6 +4421,7 @@ impl VllmPDRouter {
                     &request_json,
                     path,
                     headers,
+                    frame.as_ref(),
                 )
                 .await
             } else {
@@ -4631,13 +4650,13 @@ mod tests {
                            "grid": [[1, 4, 4], [1, 4, 4]], "prompt_len": 40, "dmeta": true});
         let mut body = json!({"token_ids": [1, 2, 3], "verl": {"session_id": "s", "prompt_len": 40,
                               "kwargs": {"pd_mm": pd_mm.clone()}}});
-        assert_eq!(strip_dmeta_pixels(&mut body), 16);
+        assert_eq!(strip_dmeta_pixels(&mut body, None), 16);
         let mut want = pd_mm.clone();
         want.as_object_mut().unwrap().remove("raw");
         assert_eq!(body["verl"]["kwargs"]["pd_mm"], want);
         assert_eq!(body["verl"]["prompt_len"], json!(40));
         assert_eq!(body["token_ids"], json!([1, 2, 3]));
-        assert_eq!(strip_dmeta_pixels(&mut body), 0); // already stripped
+        assert_eq!(strip_dmeta_pixels(&mut body, None), 0); // already stripped
         // v1 (no dmeta / dmeta false), text requests and other bodies are untouched
         for mut other in [
             json!({"verl": {"kwargs": {"pd_mm": {"raw": ["aGVsbG8="], "prompt_len": 9}}}}),
@@ -4647,7 +4666,7 @@ mod tests {
             json!({"verl": {"kwargs": {"pd_mm": null}}}),
         ] {
             let before = other.clone();
-            assert_eq!(strip_dmeta_pixels(&mut other), 0);
+            assert_eq!(strip_dmeta_pixels(&mut other, None), 0);
             assert_eq!(other, before);
         }
     }

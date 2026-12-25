@@ -96,14 +96,33 @@ fn verl_request(n: usize, images: &[&str]) -> Value {
 
 /// The frame verl's pd_http.encode_frame makes of `request`.
 fn verl_frame(request: &Value) -> (Bytes, Bytes) {
+    verl_frame_with(request, false)
+}
+
+/// [ROUTER-V2] `encode_frame(body, mm_ids)` (verl c881de857): the header's `verl.mm_layout`
+/// without `ids`; with `mm_ids` the expanded ids follow the token ids as an int32 segment.
+fn verl_frame_with(request: &Value, mm_ids: bool) -> (Bytes, Bytes) {
+    let int32 = |v: &Value| -> Vec<u8> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|t| (t.as_i64().unwrap() as i32).to_le_bytes())
+            .collect()
+    };
     let mut header = request.clone();
     let ids = header.as_object_mut().unwrap().remove("token_ids").unwrap();
-    let mut payload: Vec<u8> = ids
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|t| (t.as_i64().unwrap() as i32).to_le_bytes())
-        .collect();
+    let mut payload: Vec<u8> = int32(&ids);
+    let layout_ids = header
+        .pointer_mut("/verl/mm_layout")
+        .and_then(Value::as_object_mut)
+        .and_then(|layout| layout.remove("ids"));
+    let n_mm_ids = match (&layout_ids, mm_ids) {
+        (Some(expanded), true) => {
+            payload.extend(int32(expanded));
+            Some(expanded.as_array().unwrap().len())
+        }
+        _ => None,
+    };
     let mut lens = vec![];
     let mm = header
         .pointer_mut("/verl/kwargs/pd_mm")
@@ -116,6 +135,9 @@ fn verl_frame(request: &Value) -> (Bytes, Bytes) {
         }
     }
     header[FRAME_KEY] = json!({"n_tokens": ids.as_array().unwrap().len(), "mm_raw": lens});
+    if let Some(m) = n_mm_ids {
+        header[FRAME_KEY]["mm_ids"] = json!(m);
+    }
     let head = serde_json::to_vec(&header).unwrap();
     let mut body = pd_frame::FRAME_MAGIC.to_vec();
     body.extend_from_slice(&(head.len() as u32).to_le_bytes());
@@ -142,6 +164,11 @@ fn as_json_leg(body: &Bytes) -> Value {
     let payload = body.slice(8 + u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize..);
     header["token_ids"] = json!(frame.token_ids().unwrap());
     let mut pos = 4 * n;
+    // [ROUTER-V2] the expanded-ids segment back as verl.mm_layout.ids (verl decode_frame)
+    if let Some(m) = fr.get("mm_ids").and_then(Value::as_u64) {
+        header["verl"]["mm_layout"]["ids"] = json!(frame.mm_ids().unwrap());
+        pos += 4 * m as usize;
+    }
     let lens: Vec<usize> = fr["mm_raw"].as_array().unwrap().iter().map(|l| l.as_u64().unwrap() as usize).collect();
     if !lens.is_empty() {
         let raw: Vec<String> = lens
@@ -246,4 +273,181 @@ async fn malformed_frame_is_400_and_sends_nothing() {
     }
     assert!(p_state.legs.lock().is_empty() && d_state.legs.lock().is_empty());
     assert!(router.pd_router.pd_load.snapshot().is_empty());
+}
+
+/// [ROUTER-V2] verl's probe (a 4-byte frame): the 400 answer starts with "PD frame" and names
+/// the `mm_ids` segment (verl c881de857 `_probe_frame` then sends it); nothing is routed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_answer_names_mm_ids() {
+    let (p, p_state) = engine("P").await;
+    let (d, d_state) = engine("D").await;
+    let router = router(&[&p], &[&d], Arc::new(ConsistentHashPolicy::new())).await;
+    let response = router
+        .route_inference_generate_frame(Some(&session_headers(true)), Bytes::from_static(pd_frame::FRAME_MAGIC))
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let text = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(text.starts_with(b"PD frame"), "{text:?}");
+    assert!(String::from_utf8_lossy(&text).contains(pd_frame::FRAME_MM_IDS), "{text:?}");
+    assert!(p_state.legs.lock().is_empty() && d_state.legs.lock().is_empty());
+}
+
+/// An image request with `verl.mm_layout` (incl. "Picture:<image>"-style ids that differ from
+/// `token_ids` before the first image): with and without the `mm_ids` segment, both legs carry
+/// the client's payload byte for byte (segment included) and stand for the JSON legs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_with_mm_ids_legs_equal_the_json_legs() {
+    let (p, p_state) = engine("P").await;
+    let (d, d_state) = engine("D").await;
+    let router = router(&[&p], &[&d], Arc::new(ConsistentHashPolicy::new())).await;
+    let images = ["iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB", "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="];
+    let mut request = verl_request(3000, &images);
+    let raw: Vec<u64> = request["token_ids"].as_array().unwrap().iter().map(|t| t.as_u64().unwrap()).collect();
+    // expanded: 100 placeholder ids per image at 10 and 2000; the merged marker re-encoded at 9
+    let mut expanded: Vec<u64> = raw[..9].to_vec();
+    expanded.push(25);
+    expanded.extend(std::iter::repeat(0).take(100));
+    expanded.extend_from_slice(&raw[10..1990]);
+    expanded.extend(std::iter::repeat(0).take(100));
+    expanded.extend_from_slice(&raw[1990..]);
+    assert_eq!(expanded.len(), 3200);
+    request["verl"]["mm_layout"] = json!({"v": 1, "items": [["u0:convert_rgb", 10, 100], ["u1:convert_rgb", 1990, 100]],
+                                          "ids": expanded});
+    let response = router
+        .route_transparent(Some(&session_headers(false)), "/inference/v1/generate", &Method::POST, request.clone())
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let p_json: Value = serde_json::from_slice(&p_state.legs.lock().pop().unwrap().1).unwrap();
+    let d_json: Value = serde_json::from_slice(&d_state.legs.lock().pop().unwrap().1).unwrap();
+    for mm_ids in [true, false] {
+        let (body, payload) = verl_frame_with(&request, mm_ids);
+        assert_eq!(payload.len(), 4 * 3000 + if mm_ids { 4 * 3200 } else { 0 } + images.iter().map(|i| i.len()).sum::<usize>());
+        let response = router
+            .route_inference_generate_frame(Some(&session_headers(true)), body)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "mm_ids={mm_ids}");
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let (_, p_frame) = p_state.legs.lock().pop().unwrap();
+        let (_, d_frame) = d_state.legs.lock().pop().unwrap();
+        for leg in [&p_frame, &d_frame] {
+            assert!(leg.ends_with(&payload), "mm_ids={mm_ids}: the payload is forwarded byte for byte");
+        }
+        for (leg, reference) in [(as_json_leg(&p_frame), &p_json), (as_json_leg(&d_frame), &d_json)] {
+            let mut leg = leg;
+            let mut reference = reference.clone();
+            leg["kv_transfer_params"] = reference["kv_transfer_params"].clone();
+            if !mm_ids {
+                reference["verl"]["mm_layout"].as_object_mut().unwrap().remove("ids");
+            }
+            assert_eq!(leg, reference, "mm_ids={mm_ids}");
+        }
+    }
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
+}
+
+/// [D-META x V2-WIRE] A dmeta image request as a frame: the P leg keeps the image blobs, the
+/// D leg drops them (payload = token ids + mm_ids segment, `mm_raw` empty) = the JSON D leg
+/// without `pd_mm.raw`; a v1 (no dmeta) frame keeps them on both legs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dmeta_frame_d_leg_drops_the_blobs() {
+    let (p, p_state) = engine("P").await;
+    let (d, d_state) = engine("D").await;
+    let router = router(&[&p], &[&d], Arc::new(ConsistentHashPolicy::new())).await;
+    let images = ["iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB", "R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="];
+    for dmeta in [true, false] {
+        let mut request = verl_request(500, &images);
+        let raw = request["token_ids"].clone();
+        let mut expanded: Vec<Value> = raw.as_array().unwrap().clone();
+        expanded.extend(std::iter::repeat(json!(0)).take(200));
+        request["verl"]["mm_layout"] = json!({"v": 1, "items": [["u0", 500, 100], ["u1", 600, 100]], "ids": expanded});
+        if dmeta {
+            request["verl"]["kwargs"]["pd_mm"]["dmeta"] = json!(true);
+        }
+        let response = router
+            .route_transparent(Some(&session_headers(false)), "/inference/v1/generate", &Method::POST, request.clone())
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let p_json: Value = serde_json::from_slice(&p_state.legs.lock().pop().unwrap().1).unwrap();
+        let d_json: Value = serde_json::from_slice(&d_state.legs.lock().pop().unwrap().1).unwrap();
+        assert_eq!(d_json["verl"]["kwargs"]["pd_mm"].get("raw").is_none(), dmeta);
+        assert!(p_json["verl"]["kwargs"]["pd_mm"].get("raw").is_some());
+
+        let (body, payload) = verl_frame_with(&request, true);
+        let response = router
+            .route_inference_generate_frame(Some(&session_headers(true)), body)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "dmeta={dmeta}");
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let (_, p_frame) = p_state.legs.lock().pop().unwrap();
+        let (_, d_frame) = d_state.legs.lock().pop().unwrap();
+        assert!(p_frame.ends_with(&payload));
+        let ids_len = 4 * (500 + 700);
+        if dmeta {
+            assert!(d_frame.ends_with(&payload[..ids_len]), "the D leg ends with the ids");
+            let (header, _) = pd_frame::parse(d_frame.clone()).unwrap();
+            assert_eq!(header[FRAME_KEY]["mm_raw"], json!([]));
+            assert_eq!(header[FRAME_KEY]["mm_ids"], json!(700));
+        } else {
+            assert!(d_frame.ends_with(&payload));
+        }
+        for (leg, reference) in [(as_json_leg(&p_frame), &p_json), (as_json_leg(&d_frame), &d_json)] {
+            let mut leg = leg;
+            leg["kv_transfer_params"] = reference["kv_transfer_params"].clone();
+            assert_eq!(&leg, reference, "dmeta={dmeta}");
+        }
+    }
+    assert!(router.pd_router.pd_load.snapshot().is_empty());
+}
+
+/// [V2-WIRE x ROUTER-V2] The exact KV index reads a frame request's ids from its payload: the
+/// P choice's keys and (local, Store) split per P rank are those of the same JSON request
+/// (image request with the `mm_ids` segment, without it = text prefix, text request); the
+/// header alone has no prefix identity.
+#[test]
+fn exact_index_keys_of_a_frame_equal_the_json_keys() {
+    use crate::engine_block_hash::{EngineBlockHasher, EngineHashAlgo, DEFAULT_NONE_HASH_SEED};
+    use crate::kv_index::exact::ExactKvIndex;
+    let exact = ExactKv {
+        index: Arc::new(ExactKvIndex::new(std::time::Duration::from_secs(600))),
+        hasher: EngineBlockHasher::new(EngineHashAlgo::Sha256Pickle, 16, 0, DEFAULT_NONE_HASH_SEED),
+    };
+    let images = ["iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"];
+    let mut image = verl_request(300, &images);
+    let mut expanded: Vec<Value> = image["token_ids"].as_array().unwrap()[..40].to_vec();
+    expanded[39] = json!(25); // the merged marker re-encoded: differs from token_ids before the image
+    expanded.extend(std::iter::repeat(json!(0)).take(100));
+    expanded.extend(image["token_ids"].as_array().unwrap()[40..].iter().cloned());
+    image["verl"]["mm_layout"] = json!({"v": 1, "items": [["u0:convert_rgb", 40, 100]], "ids": expanded});
+    image["sampling_params"]["s6_cache_salt"] = json!("ns");
+    let prefill: Vec<Arc<dyn Worker>> = (0..2)
+        .map(|rank| {
+            Arc::new(DPAwareWorker::new("http://prefill".into(), rank, 2, WorkerType::Prefill { bootstrap_port: None }))
+                as Arc<dyn Worker>
+        })
+        .collect();
+    let json_keys = exact.keys(&image, None).unwrap();
+    assert_eq!(json_keys.len(), 400 / 16);
+    exact.index.store_device(&VllmPDRouter::kv_target(prefill[1].as_ref()), &json_keys[..20]);
+    exact.index.store_pool(&json_keys);
+    for (request, mm_ids, blocks) in [(&image, true, 25), (&image, false, 2), (&verl_request(300, &[]), true, 18)] {
+        let (body, _) = verl_frame_with(request, mm_ids);
+        let (header, frame) = pd_frame::parse(body).unwrap();
+        let mut reference = request.clone();
+        if !mm_ids {
+            reference["verl"]["mm_layout"].as_object_mut().map(|layout| layout.remove("ids"));
+        }
+        let keys = exact.keys(&header, Some(&frame)).unwrap();
+        assert_eq!(keys.len(), blocks, "mm_ids={mm_ids}");
+        assert_eq!(Some(keys), exact.keys(&reference, None), "mm_ids={mm_ids}");
+        assert_eq!(
+            exact.prefill_cache(&header, Some(&frame), &prefill),
+            exact.prefill_cache(&reference, None, &prefill),
+            "mm_ids={mm_ids}"
+        );
+        assert_eq!(exact.keys(&header, None), None, "the header alone has no ids");
+    }
+    let split = exact.prefill_cache(&image, None, &prefill).unwrap();
+    assert_eq!(split.values().map(|&(local, _)| local).max(), Some(20 * 16));
 }
