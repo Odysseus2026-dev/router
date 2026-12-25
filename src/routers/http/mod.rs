@@ -14,6 +14,7 @@ mod pd_decode_kvbal_sim;
 mod pd_decode_prefix;
 mod pd_intra_engine;
 mod pd_kv_state;
+mod pd_mm_layout;
 mod pd_prefill_admit;
 mod pd_prefill_affinity;
 mod pd_prefill_cost;

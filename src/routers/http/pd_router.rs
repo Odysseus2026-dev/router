@@ -113,7 +113,7 @@ pub(super) fn select_pd_pair_binding(
     }
     // [SGLBAL] sglang's session affinity picks P on sticky_least_loaded's
     // session table (off: `prefill_affinity` is None, the old path below).
-    let affinity = context.prefill_affinity.zip(
+    let affinity = context.prefill_affinity.clone().zip(
         prefill_policy
             .as_any()
             .downcast_ref::<crate::policies::StickyLeastLoadedPolicy>(),

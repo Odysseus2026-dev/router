@@ -148,6 +148,42 @@ pub fn block_hashes(tokens: &[u64], block_size: usize) -> Vec<u64> {
         .collect()
 }
 
+/// [ROUTER-V2] [`block_hashes`] with the images' identities: a block an
+/// image overlaps also hashes each `(identifier, offset in the block)` (the
+/// engine's `("mm", identifier, offset)` extra keys), so two prompts whose
+/// expanded placeholder tokens agree but whose images differ no longer share
+/// a block. A block without images hashes exactly as [`block_hashes`] does
+/// (text requests are unchanged).
+pub fn block_hashes_mm(
+    tokens: &[u32],
+    block_size: usize,
+    mm: &[crate::engine_block_hash::MmItem],
+) -> Vec<u64> {
+    let block_size = block_size.max(1);
+    let mut parent = 0_u64;
+    let mut mm_index = 0;
+    tokens
+        .chunks_exact(block_size)
+        .enumerate()
+        .map(|(b, chunk)| {
+            let start = b * block_size;
+            let (keys, next) =
+                crate::engine_block_hash::mm_keys_in_window(mm, start, start + block_size, mm_index);
+            mm_index = next;
+            let block: Vec<u64> = chunk.iter().map(|&t| u64::from(t)).collect();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            parent.hash(&mut hasher);
+            block.as_slice().hash(&mut hasher);
+            for (item, offset) in keys {
+                mm[item].identifier.hash(&mut hasher);
+                offset.hash(&mut hasher);
+            }
+            parent = hasher.finish();
+            parent
+        })
+        .collect()
+}
+
 /// Prefix inputs of one Decode choice.
 #[derive(Debug, Clone)]
 pub struct DecodePrefixScores {
@@ -656,5 +692,22 @@ mod tests {
         drop(second);
         assert_eq!(t.resident_blocks(&a), 3);
         assert_eq!(t.record_len("s", &a), Some(2));
+    }
+
+    /// [ROUTER-V2] Text blocks hash as before; image blocks also hash the
+    /// image identity, so a swapped image breaks the shared prefix there.
+    #[test]
+    fn mm_block_hashes_keep_text_and_separate_images() {
+        use crate::engine_block_hash::MmItem;
+        let tokens: Vec<u32> = (0..64).map(|t| if (20..40).contains(&t) { 9 } else { t }).collect();
+        let wide: Vec<u64> = tokens.iter().map(|&t| u64::from(t)).collect();
+        assert_eq!(block_hashes_mm(&tokens, 16, &[]), block_hashes(&wide, 16));
+        let img = |id: &str| vec![MmItem { identifier: id.into(), offset: 20, length: 20 }];
+        let a = block_hashes_mm(&tokens, 16, &img("uuid:a"));
+        let b = block_hashes_mm(&tokens, 16, &img("uuid:b"));
+        assert_eq!(a[0], b[0], "block 0 has no image");
+        assert_eq!(a[0], block_hashes(&wide, 16)[0]);
+        assert_ne!(a[1], b[1]);
+        assert_ne!(a[3], b[3], "the chain carries the difference");
     }
 }

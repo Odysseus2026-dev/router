@@ -235,11 +235,15 @@ impl AffinityConfig {
 }
 
 /// The affinity input of one P leg; `None` in the request context = off.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PrefillAffinity {
     pub config: AffinityConfig,
     /// This leg's prompt tokens (`pd_prefill_admit::leg_tokens`).
     pub leg_tokens: Option<u64>,
+    /// [ROUTER-V2] The exact KV index's (local, Store) prompt tokens per P
+    /// worker URL (`VLLM_ROUTER_KV_EXACT_INDEX`, read by the cost model only);
+    /// `None` = no index.
+    pub cache: Option<Arc<std::collections::HashMap<String, (u64, u64)>>>,
 }
 
 /// One P engine: the eligible P ranks sharing a base URL, in caller order.
@@ -675,15 +679,31 @@ pub(super) fn select(
     };
     // [ROUTER-V2] The charge of the leg on a rank that does not hold the
     // session (off: its whole prompt, as before).
-    let other_charge = |prompt: u64, binding: Option<&SessionBinding>| match cost.as_ref() {
+    // With the exact KV index (`input.cache`), a rank's split is what the
+    // index holds for it; without, the estimates below.
+    let exact = |index: usize, prompt: u64| {
+        let (local, store) = *input.cache.as_ref()?.get(workers[index].url())?;
+        let local = local.min(prompt);
+        let store = store.min(prompt - local);
+        Some(super::pd_prefill_cost::Split {
+            local,
+            store,
+            miss: prompt - local - store,
+        })
+    };
+    let other_charge = |index: usize, prompt: u64, binding: Option<&SessionBinding>| match cost
+        .as_ref()
+    {
         None => Charge::tokens(prompt),
         Some(model) => Charge::of(
             Some(model),
-            model.other_split(prompt, binding.and_then(|b| binding_base(b, prompt))),
+            exact(index, prompt).unwrap_or_else(|| {
+                model.other_split(prompt, binding.and_then(|b| binding_base(b, prompt)))
+            }),
         ),
     };
     // A new session / no session (or its unit is gone): cold everywhere.
-    let new_charge = leg.map(|prompt| other_charge(prompt, None));
+    let new_charge = |index: usize| leg.map(|prompt| other_charge(index, prompt, None));
     let rank_on = |position: usize, bound_rank: Option<usize>, rng: &mut _| {
         choose_rank(
             &engines[position],
@@ -707,14 +727,17 @@ pub(super) fn select(
             if Some(owner_index) == bound_rank {
                 Charge::of(
                     cost.as_ref(),
-                    CostModel::owner_split(prompt, owner_uncached(binding, prompt)),
+                    cost.and(exact(owner_index, prompt)).unwrap_or_else(|| {
+                        CostModel::owner_split(prompt, owner_uncached(binding, prompt))
+                    }),
                 )
             } else {
-                other_charge(prompt, Some(binding))
+                other_charge(owner_index, prompt, Some(binding))
             }
         });
-        // [ROUTER-V2] What the leg costs on any rank but its own.
-        let moved_charge = leg.map(|prompt| other_charge(prompt, Some(binding)));
+        // [ROUTER-V2] What the leg costs on a rank but its own.
+        let moved_charge =
+            |index: usize| leg.map(|prompt| other_charge(index, prompt, Some(binding)));
         // [PR46-FIX] The engine is decided first, exactly as without the
         // switch (keep / balanced move / PADMIT overflow / NO_ADMISSIBLE);
         // the intra-engine rank balance then runs only inside the engine
@@ -774,7 +797,7 @@ pub(super) fn select(
             } else {
                 alt
             };
-            finish(chosen, moved_charge, "session_rebound")
+            finish(chosen, moved_charge(chosen), "session_rebound")
         };
         if rejected {
             return match alternative {
@@ -799,7 +822,7 @@ pub(super) fn select(
                 .map(|(pending, charge)| pending.saturating_add(charge.pending)),
             BalancedBy::RunningRequests => Some(unit_load(index).inflight),
         };
-        let (a, b) = (metric(owner_index, owner_charge), metric(alt, moved_charge));
+        let (a, b) = (metric(owner_index, owner_charge), metric(alt, moved_charge(alt)));
         return Some(match (a, b) {
             (Some(a), Some(b))
                 if a.saturating_sub(b) > config.load_gap()
@@ -842,7 +865,7 @@ pub(super) fn select(
         } else {
             index
         };
-        return Some(finish(chosen, new_charge, outcome));
+        return Some(finish(chosen, new_charge(chosen), outcome));
     }
     match config.no_admissible {
         NoAdmissible::Reject => {
@@ -850,7 +873,7 @@ pub(super) fn select(
             None
         }
         NoAdmissible::Keep => {
-            pick(false, rng).map(|index| finish(index, new_charge, "no_admissible_kept"))
+            pick(false, rng).map(|index| finish(index, new_charge(index), "no_admissible_kept"))
         }
     }
 }
@@ -933,6 +956,7 @@ mod tests {
         endpoints: Vec<PdEndpoint>,
         loads: Loads,
         sll: StickyLeastLoadedPolicy,
+        cache: Option<Arc<std::collections::HashMap<String, (u64, u64)>>>,
     }
 
     impl Fleet {
@@ -948,6 +972,7 @@ mod tests {
                 endpoints,
                 loads: Loads::new(),
                 sll: StickyLeastLoadedPolicy::with_expiration_secs(3600),
+                cache: None,
             }
         }
 
@@ -1001,6 +1026,7 @@ mod tests {
                 PrefillAffinity {
                     config,
                     leg_tokens: leg,
+                    cache: self.cache.clone(),
                 },
                 &mut StdRng::seed_from_u64(seed),
             )
@@ -1761,6 +1787,7 @@ mod tests {
             ctx.prefill_affinity = on.then_some(PrefillAffinity {
                 config: config(AffinityMode::Balanced),
                 leg_tokens: leg,
+                cache: None,
             });
             let (policy, decode_policy): (&dyn LoadBalancingPolicy, &dyn LoadBalancingPolicy) =
                 (&policy, &decode_policy);
@@ -1833,6 +1860,7 @@ mod tests {
             ctx.prefill_affinity = Some(PrefillAffinity {
                 config: cfg,
                 leg_tokens: Some(tokens),
+                cache: None,
             });
             let select = |l: &Loads| select_pd_pair(l, &f.workers, &d, &f.sll, &dp, &ctx);
             if deferred {
@@ -2194,5 +2222,39 @@ mod tests {
         // charged the other-rank split: 0.67 / 0.21 of the 80K prefix cached
         let split = model.other_split(80_500, Some(80_000));
         assert_eq!(pick.new_prefill_tokens, Some(model.cost(split)));
+    }
+
+    /// [ROUTER-V2] With the exact KV index, a rank's charge uses what the
+    /// index says it holds (local / Store), not the session estimate; off
+    /// (no cost model) the index is not consulted.
+    #[test]
+    fn cost_model_uses_the_exact_index_split() {
+        use crate::routers::http::pd_prefill_cost::{CostModel, Split};
+        let mut fleet = Fleet::new(2, 1);
+        let model = CostModel::default();
+        let mut on = config(AffinityMode::Prefer);
+        on.cost = Some(model);
+        let url = |e: usize| fleet.workers[fleet.index(e, 0)].url().to_owned();
+        let cache: std::collections::HashMap<String, (u64, u64)> =
+            [(url(0), (60_000, 10_000)), (url(1), (0, 70_000))].into_iter().collect();
+        fleet.cache = Some(Arc::new(cache));
+        fleet.bind("s", 0, 0, Some(80_000));
+        let pick = fleet.pick(Some("s"), on, Some(82_000)).unwrap();
+        assert_eq!(fleet.at(&pick), (0, 0));
+        let want = model.cost(Split { local: 60_000, store: 10_000, miss: 12_000 });
+        assert_eq!(pick.new_prefill_tokens, Some(want), "the owner pays its real misses");
+        // a new session lands with the split of the rank it went to
+        let cold = fleet.pick(Some("n"), on, Some(82_000)).unwrap();
+        let (e, _) = fleet.at(&cold);
+        let want = if e == 0 {
+            model.cost(Split { local: 60_000, store: 10_000, miss: 12_000 })
+        } else {
+            model.cost(Split { local: 0, store: 70_000, miss: 12_000 })
+        };
+        assert_eq!(cold.new_prefill_tokens, Some(want));
+        // cost model off: the token charge of before, index ignored
+        fleet.bind("t", 0, 0, Some(80_000));
+        let off = fleet.pick(Some("t"), config(AffinityMode::Prefer), Some(82_000)).unwrap();
+        assert_eq!(off.new_prefill_tokens, Some(2_000));
     }
 }

@@ -7,6 +7,7 @@ use super::pd_decode_bucket::{self, LongRequest, PdTuning, PdTuningParams};
 use super::pd_decode_prefix::{self, DecodePrefixConfig, DecodePrefixTable};
 use super::pd_prefill_admit;
 use super::pd_prefill_affinity;
+use super::pd_mm_layout;
 use super::pd_prefill_cost;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
@@ -279,6 +280,107 @@ pub struct VllmPDRouter {
     prefill_max_pending_tokens: Option<u64>,
     /// [SGLBAL] `VLLM_ROUTER_PREFILL_AFFINITY_*`; `None` = off.
     prefill_affinity: Option<pd_prefill_affinity::AffinityConfig>,
+    /// [ROUTER-V2] The exact KV index and the engines' block hasher
+    /// (`VLLM_ROUTER_KV_EXACT_INDEX=1`); `None` = off.
+    exact_kv: Option<ExactKv>,
+}
+
+/// [ROUTER-V2] The exact KV index with the engine block-hash configuration
+/// the router reproduces (`VLLM_ROUTER_KV_HASH_{ALGO,SEED,BLOCK_SIZE,LOOKAHEAD}`).
+#[derive(Clone)]
+struct ExactKv {
+    index: Arc<crate::kv_index::exact::ExactKvIndex>,
+    hasher: crate::engine_block_hash::EngineBlockHasher,
+}
+
+impl std::fmt::Debug for ExactKv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExactKv").field("hasher", &self.hasher).field("entries", &self.index.len()).finish()
+    }
+}
+
+impl ExactKv {
+    fn from_env() -> Result<Option<Self>, String> {
+        let Some(index) = crate::kv_index::exact::install_from_env()? else {
+            return Ok(None);
+        };
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let algo = crate::engine_block_hash::EngineHashAlgo::parse(
+            var("VLLM_ROUTER_KV_HASH_ALGO").as_deref().unwrap_or("sha256"),
+        )?;
+        let seed = var("VLLM_ROUTER_KV_HASH_SEED")
+            .unwrap_or_else(|| crate::engine_block_hash::DEFAULT_NONE_HASH_SEED.to_owned());
+        let num = |name: &str, default: usize| -> Result<usize, String> {
+            var(name).map_or(Ok(default), |v| {
+                v.trim().parse().map_err(|_| format!("{name}='{v}': expected an integer"))
+            })
+        };
+        let block_size = num("VLLM_ROUTER_KV_HASH_BLOCK_SIZE", 64)?;
+        if block_size == 0 {
+            return Err("VLLM_ROUTER_KV_HASH_BLOCK_SIZE must be > 0".into());
+        }
+        let lookahead = num("VLLM_ROUTER_KV_HASH_LOOKAHEAD", 0)?;
+        warn!(
+            "Exact KV index on ({}): engine block hashes {algo:?}, block size {block_size}, lookahead {lookahead}, \
+             seed {}; Store entries trusted {} s",
+            crate::kv_index::exact::ENABLE_ENV,
+            if seed == crate::engine_block_hash::DEFAULT_NONE_HASH_SEED { "default" } else { "PYTHONHASHSEED" },
+            std::env::var(crate::kv_index::exact::STORE_TTL_ENV).unwrap_or_else(|_| "600".into())
+        );
+        Ok(Some(Self {
+            index,
+            hasher: crate::engine_block_hash::EngineBlockHasher::new(algo, block_size, lookahead, &seed),
+        }))
+    }
+
+    /// The request's engine block keys (`None` = no prefix identity).
+    fn keys(&self, request: &Value) -> Option<Vec<u64>> {
+        let (view, outcome) = pd_mm_layout::hash_view(request);
+        if outcome != pd_mm_layout::LayoutOutcome::Text {
+            metrics::counter!("vllm_router_pd_mm_layout_total", "outcome" => outcome.label())
+                .increment(1);
+        }
+        let view = view?;
+        let input = crate::engine_block_hash::HashInputs {
+            tokens: &view.tokens,
+            mm: &view.mm,
+            cache_salt: pd_mm_layout::cache_salt(request),
+            weight_version: None,
+            lora: None,
+        };
+        Some(
+            self.hasher
+                .block_hashes(&input)
+                .iter()
+                .map(|h| crate::kv_index::exact::key_of(h))
+                .collect(),
+        )
+    }
+
+    /// (local, Store) prompt tokens per P worker URL.
+    fn prefill_cache(
+        &self,
+        request: &Value,
+        workers: &[Arc<dyn Worker>],
+    ) -> Option<HashMap<String, (u64, u64)>> {
+        let keys = self.keys(request)?;
+        let matched = self.index.match_prefix(&keys);
+        let block = self.hasher.block_size() as u64;
+        let store = u64::from(matched.store_blocks) * block;
+        Some(
+            workers
+                .iter()
+                .map(|worker| {
+                    let target = crate::kv_index::RoutableTarget {
+                        instance_id: Arc::from(worker.base_url()),
+                        dp_rank: worker.dp_rank().unwrap_or(0) as u32,
+                    };
+                    let local = u64::from(matched.device_blocks(&target)) * block;
+                    (worker.url().to_owned(), (local, store.saturating_sub(local)))
+                })
+                .collect(),
+        )
+    }
 }
 
 /// Transfer ID prefix used by MoRI-IO to correlate prefill and decode legs.
@@ -1443,6 +1545,7 @@ impl VllmPDRouter {
     /// the prompt; the hashes stay on `tokens`.
     fn decode_prefix_inputs(
         &self,
+        request: &Value,
         headers: Option<&HeaderMap>,
         tokens: Option<&[u64]>,
         prompt_len: usize,
@@ -1458,7 +1561,18 @@ impl VllmPDRouter {
             .filter(|session| !session.is_empty())?
             .to_owned();
         let tokens = tokens?;
-        let hashes = pd_decode_prefix::block_hashes(tokens, table.config().block_size);
+        // [ROUTER-V2] An image request (`verl.mm_layout`) hashes its expanded
+        // prompt with the images' identities; an invalid layout has no prefix
+        // credit (fail closed). A text request hashes `token_ids` as before.
+        let hashes = if request.get("verl").and_then(|v| v.get("mm_layout")).is_some_and(|l| !l.is_null()) {
+            let (view, outcome) = pd_mm_layout::hash_view(request);
+            metrics::counter!("vllm_router_pd_mm_layout_total", "outcome" => outcome.label())
+                .increment(1);
+            let view = view?;
+            pd_decode_prefix::block_hashes_mm(&view.tokens, table.config().block_size, &view.mm)
+        } else {
+            pd_decode_prefix::block_hashes(tokens, table.config().block_size)
+        };
         let endpoints: Vec<PdEndpoint> = candidates
             .iter()
             .map(|worker| PdEndpoint::for_worker(worker.as_ref()))
@@ -1596,6 +1710,7 @@ impl VllmPDRouter {
                 continue;
             }
             let prefix = self.decode_prefix_inputs(
+                request,
                 headers,
                 tokens.as_deref(),
                 prompt_len,
@@ -1773,6 +1888,12 @@ impl VllmPDRouter {
             .map(|config| pd_prefill_affinity::PrefillAffinity {
                 config,
                 leg_tokens: pd_prefill_admit::leg_tokens(request, router_prompts.map(|p| &p[..])),
+                // [ROUTER-V2] the index's split per P rank, for the cost model
+                cache: config
+                    .cost
+                    .and(self.exact_kv.as_ref())
+                    .and_then(|exact| exact.prefill_cache(request, prefill_workers))
+                    .map(Arc::new),
             });
         // [PADMIT] Only an admission with P candidates (not the D commit).
         let prefill_admission = self
@@ -3395,6 +3516,7 @@ impl VllmPDRouter {
                 ctx.policy_registry.get_prefill_policy().name()
             );
         }
+        let exact_kv = ExactKv::from_env()?;
         let prefill_affinity = Self::prefill_affinity(
             |name| std::env::var(name).ok(),
             prefill_max_pending_tokens,
@@ -3488,6 +3610,7 @@ impl VllmPDRouter {
                 }),
                 prefill_max_pending_tokens,
                 prefill_affinity,
+                exact_kv: exact_kv.clone(),
             })
         } else {
             // Direct URL mode (same as PdRouterBase)
@@ -3619,6 +3742,7 @@ impl VllmPDRouter {
                 }),
                 prefill_max_pending_tokens,
                 prefill_affinity,
+                exact_kv: exact_kv.clone(),
             })
         }
     }
