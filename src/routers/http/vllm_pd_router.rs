@@ -7,6 +7,7 @@ use super::pd_decode_bucket::{self, LongRequest, PdTuning, PdTuningParams};
 use super::pd_decode_prefix::{self, DecodePrefixConfig, DecodePrefixTable};
 use super::pd_prefill_admit;
 use super::pd_prefill_affinity;
+use super::pd_prefill_cost;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
@@ -1306,8 +1307,17 @@ impl VllmPDRouter {
         prefill_policy: &str,
     ) -> Result<Option<pd_prefill_affinity::AffinityConfig>, String> {
         let Some(config) =
-            pd_prefill_affinity::AffinityConfig::from_env(lookup, max_pending_prefill_tokens)?
+            pd_prefill_affinity::AffinityConfig::from_env(&lookup, max_pending_prefill_tokens)?
         else {
+            // [ROUTER-V2] The cost model charges the affinity's ledger: refuse
+            // it without the affinity instead of silently ignoring it.
+            if pd_prefill_cost::CostModel::from_env(&lookup)?.is_some() {
+                return Err(format!(
+                    "{}=1 needs the P affinity ({} prefer | balanced)",
+                    pd_prefill_cost::COST_MODEL_ENV,
+                    pd_prefill_affinity::MODE_ENV,
+                ));
+            }
             return Ok(None);
         };
         if prefill_policy != "sticky_least_loaded" {
@@ -1329,6 +1339,15 @@ impl VllmPDRouter {
             config.no_admissible,
             config.max_pending_prefill_tokens
         );
+        if let Some(cost) = config.cost {
+            warn!(
+                "Prefill cost model on ({}): P charges, the admission cap ({:?}) and the affinity gap are in \
+                 eq-tokens of the estimated prefill cost: {:?}",
+                pd_prefill_cost::COST_MODEL_ENV,
+                config.max_pending_prefill_tokens,
+                cost
+            );
+        }
         Ok(Some(config))
     }
 

@@ -16,6 +16,7 @@ mod pd_intra_engine;
 mod pd_kv_state;
 mod pd_prefill_admit;
 mod pd_prefill_affinity;
+mod pd_prefill_cost;
 mod pd_program_adapter;
 pub mod pd_router;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

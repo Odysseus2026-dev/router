@@ -61,6 +61,7 @@ use rand::Rng;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info};
 
+use super::pd_prefill_cost::{Charge, CostModel};
 use super::pd_types::{Loads, PdEndpoint, PdRequestContext, Stage, StageDecision};
 use crate::core::Worker;
 use crate::metrics::RouterMetrics;
@@ -131,6 +132,9 @@ pub struct AffinityConfig {
     pub max_pending_prefill_tokens: Option<u64>,
     pub scope: Scope,
     pub intra_engine: bool,
+    /// [ROUTER-V2] `VLLM_ROUTER_PREFILL_COST_MODEL`: charges in eq-tokens of
+    /// the prefill cost model; `None` = the token charges of before.
+    pub cost: Option<super::pd_prefill_cost::CostModel>,
 }
 
 impl AffinityConfig {
@@ -145,6 +149,7 @@ impl AffinityConfig {
             max_pending_prefill_tokens: None,
             scope: Scope::Engine,
             intra_engine: false,
+            cost: None,
         }
     }
 
@@ -224,6 +229,7 @@ impl AffinityConfig {
             Some(other) => return Err(bad(SCOPE_ENV, other, "engine, rank or engine_rank")),
         }
         config.intra_engine = super::pd_intra_engine::enabled(&get)?;
+        config.cost = super::pd_prefill_cost::CostModel::from_env(&get)?;
         Ok(Some(config))
     }
 }
@@ -385,6 +391,17 @@ fn owner_uncached(binding: &SessionBinding, prompt: u64) -> u64 {
     match base {
         Some(base) if prompt >= base => prompt - base,
         _ => prompt,
+    }
+}
+
+/// [ROUTER-V2] The session's previous prompt (the prefix it left on its
+/// rank), as [`owner_uncached`] reads the table.
+fn binding_base(binding: &SessionBinding, prompt: u64) -> Option<u64> {
+    let (previous, last) = binding.prompt_lens;
+    if last == Some(prompt) {
+        previous
+    } else {
+        last
     }
 }
 
@@ -609,7 +626,10 @@ pub(super) fn select(
         }
         selected
     };
-    let finish = |index: usize, charge: Option<u64>, outcome: &'static str| {
+    // [ROUTER-V2] Off, a charge is the token count (pending = miss); on, the
+    // ledger gets the leg's cost in eq-tokens and `miss` its recomputed part.
+    let cost = config.cost;
+    let finish = |index: usize, charge: Option<Charge>, outcome: &'static str| {
         if let Some(session) = session {
             sll.affinity_commit(session, workers[index].url(), leg);
         }
@@ -624,7 +644,7 @@ pub(super) fn select(
             outcome,
             session = ?session,
             prefill = ?endpoints[index],
-            charge = ?charge,
+            charge = ?charge.map(|charge| charge.pending),
             pending = ?load.pending,
             inflight = load.inflight,
             "P affinity"
@@ -632,26 +652,38 @@ pub(super) fn select(
         StageDecision {
             fallback_reason: (outcome == "session_rebound").then_some("prefill_affinity_rebound"),
             prefill_work: if local_balance {
-                leg.zip(charge).map_or(0, |(length, uncached)| {
-                    u128::from(length) * u128::from(uncached)
+                leg.zip(charge).map_or(0, |(length, charge)| match cost {
+                    None => u128::from(length) * u128::from(charge.miss),
+                    Some(_) => u128::from(charge.pending),
                 })
             } else {
                 0
             },
             credited_prefix_tokens: if local_balance {
                 leg.zip(charge)
-                    .map(|(total, uncached)| total.saturating_sub(uncached))
+                    .map(|(total, charge)| total.saturating_sub(charge.miss))
             } else {
                 None
             },
             worker_index: index,
             endpoint: endpoints[index].clone(),
             score: None,
-            new_prefill_tokens: charge,
+            new_prefill_tokens: charge.map(|charge| charge.pending),
             affinity_outcome: None,
             affinity: None,
         }
     };
+    // [ROUTER-V2] The charge of the leg on a rank that does not hold the
+    // session (off: its whole prompt, as before).
+    let other_charge = |prompt: u64, binding: Option<&SessionBinding>| match cost.as_ref() {
+        None => Charge::tokens(prompt),
+        Some(model) => Charge::of(
+            Some(model),
+            model.other_split(prompt, binding.and_then(|b| binding_base(b, prompt))),
+        ),
+    };
+    // A new session / no session (or its unit is gone): cold everywhere.
+    let new_charge = leg.map(|prompt| other_charge(prompt, None));
     let rank_on = |position: usize, bound_rank: Option<usize>, rng: &mut _| {
         choose_rank(
             &engines[position],
@@ -673,11 +705,16 @@ pub(super) fn select(
         let rejected = !admits(config, unit_load(owner_index));
         let owner_charge = leg.map(|prompt| {
             if Some(owner_index) == bound_rank {
-                owner_uncached(binding, prompt)
+                Charge::of(
+                    cost.as_ref(),
+                    CostModel::owner_split(prompt, owner_uncached(binding, prompt)),
+                )
             } else {
-                prompt
+                other_charge(prompt, Some(binding))
             }
         });
+        // [ROUTER-V2] What the leg costs on any rank but its own.
+        let moved_charge = leg.map(|prompt| other_charge(prompt, Some(binding)));
         // [PR46-FIX] The engine is decided first, exactly as without the
         // switch (keep / balanced move / PADMIT overflow / NO_ADMISSIBLE);
         // the intra-engine rank balance then runs only inside the engine
@@ -737,7 +774,7 @@ pub(super) fn select(
             } else {
                 alt
             };
-            finish(chosen, leg, "session_rebound")
+            finish(chosen, moved_charge, "session_rebound")
         };
         if rejected {
             return match alternative {
@@ -755,14 +792,14 @@ pub(super) fn select(
         let Some(alt) = alternative else {
             return Some(keep("balanced_keep"));
         };
-        let metric = |index: usize, charge: Option<u64>| match config.balanced_by {
+        let metric = |index: usize, charge: Option<Charge>| match config.balanced_by {
             BalancedBy::PrefillTokens => unit_load(index)
                 .pending
                 .zip(charge)
-                .map(|(pending, charge)| pending.saturating_add(charge)),
+                .map(|(pending, charge)| pending.saturating_add(charge.pending)),
             BalancedBy::RunningRequests => Some(unit_load(index).inflight),
         };
-        let (a, b) = (metric(owner_index, owner_charge), metric(alt, leg));
+        let (a, b) = (metric(owner_index, owner_charge), metric(alt, moved_charge));
         return Some(match (a, b) {
             (Some(a), Some(b))
                 if a.saturating_sub(b) > config.load_gap()
@@ -805,7 +842,7 @@ pub(super) fn select(
         } else {
             index
         };
-        return Some(finish(chosen, leg, outcome));
+        return Some(finish(chosen, new_charge, outcome));
     }
     match config.no_admissible {
         NoAdmissible::Reject => {
@@ -813,7 +850,7 @@ pub(super) fn select(
             None
         }
         NoAdmissible::Keep => {
-            pick(false, rng).map(|index| finish(index, leg, "no_admissible_kept"))
+            pick(false, rng).map(|index| finish(index, new_charge, "no_admissible_kept"))
         }
     }
 }
@@ -2098,4 +2135,64 @@ mod tests {
 
     const GOLDEN_N: usize = 6165; // [PR46-FIX] affinity_seeded_replay_golden on the unpatched c8f629fa (fix/base_replay.log)
     const GOLDEN_H: &str = "4c6a3c28eddf6810";
+
+    /// [ROUTER-V2] Cost model on: the ledger charge is the leg's cost in
+    /// eq-tokens (owner: its growth on the local prefix; elsewhere the
+    /// measured shares of the previous prompt), off it is the token count.
+    #[test]
+    fn cost_model_charges_eq_tokens_and_off_keeps_tokens() {
+        let fleet = Fleet::new(2, 1);
+        fleet.bind("s", 0, 0, Some(80_000));
+        let mut on = config(AffinityMode::Prefer);
+        on.cost = Some(crate::routers::http::pd_prefill_cost::CostModel::default());
+        let off = config(AffinityMode::Prefer);
+        let pick_off = fleet.pick(Some("s"), off, Some(82_000)).unwrap();
+        assert_eq!(pick_off.new_prefill_tokens, Some(2_000));
+        fleet.bind("t", 0, 0, Some(80_000));
+        let pick_on = fleet.pick(Some("t"), on, Some(82_000)).unwrap();
+        assert_eq!(fleet.at(&pick_on), (0, 0));
+        // 1625 + 2000 + 8.75 * 2000 * 81000 / 1e6
+        assert_eq!(pick_on.new_prefill_tokens, Some(5_043));
+        // a new session is cold everywhere
+        let cold = fleet.pick(Some("new"), on, Some(10_000)).unwrap();
+        assert_eq!(cold.new_prefill_tokens, Some(1625 + 10_000 + 438));
+    }
+
+    /// [ROUTER-V2] Balanced: token counts never move a session whose owner
+    /// holds many small legs (each a few hundred tokens) -- their pending
+    /// tokens look small; the cost model sees the per-leg overhead and moves
+    /// it, its alternative charged the Store / shared-prefix split.
+    #[test]
+    fn cost_model_sees_the_overhead_of_many_small_legs() {
+        let mut fleet = Fleet::new(2, 1);
+        let mut base = config(AffinityMode::Balanced);
+        base.load_factor = 2.0;
+        base.load_gap = Some(1024);
+        // owner: 60 small legs of 300 tokens (18K tokens; ~128K eq-tokens)
+        fleet.set(0, 0, 18_000, 60);
+        // alternative: 2 big cold legs (30K tokens)
+        fleet.set(1, 0, 30_000, 2);
+        fleet.bind("s", 0, 0, Some(80_000));
+        let off = fleet.pick(Some("s"), base, Some(80_500)).unwrap();
+        assert_eq!(fleet.at(&off), (0, 0), "tokens: 18.5K owner vs 110.5K alternative keeps");
+        // the same ledger in eq-tokens (what the cost model would have charged)
+        let model = crate::routers::http::pd_prefill_cost::CostModel::default();
+        let small = model.cost(crate::routers::http::pd_prefill_cost::Split {
+            local: 80_000,
+            store: 0,
+            miss: 300,
+        });
+        let big = model.cost(crate::routers::http::pd_prefill_cost::Split::cold(15_000));
+        fleet.set(0, 0, 60 * small, 60);
+        fleet.set(1, 0, 2 * big, 2);
+        let mut on = base;
+        on.cost = Some(model);
+        fleet.bind("t", 0, 0, Some(80_000));
+        let pick = fleet.pick(Some("t"), on, Some(80_500)).unwrap();
+        assert_eq!(fleet.at(&pick), (1, 0), "eq-tokens: the busy owner moves");
+        assert_eq!(pick.fallback_reason, Some("prefill_affinity_rebound"));
+        // charged the other-rank split: 0.67 / 0.21 of the 80K prefix cached
+        let split = model.other_split(80_500, Some(80_000));
+        assert_eq!(pick.new_prefill_tokens, Some(model.cost(split)));
+    }
 }
