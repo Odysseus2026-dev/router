@@ -614,4 +614,27 @@ mod tests {
         want.extend_from_slice(&[0x94, b'.']);
         assert_eq!(bytes, want);
     }
+
+    /// Request-side cost: engine hashes of an 86K-token prompt (1344 blocks
+    /// of 64) with 4 images (`cargo test --release ... -- --ignored`).
+    #[test]
+    #[ignore]
+    fn hash_86k_prompt_latency() {
+        let tokens: Vec<u32> = (0..86_016u32).map(|t| t.wrapping_mul(2654435761) % 151_000).collect();
+        let mm: Vec<MmItem> = (0..4)
+            .map(|i| MmItem { identifier: format!("uuid:{i:040}"), offset: 1000 + i * 3000, length: 1024 })
+            .collect();
+        for algo in [EngineHashAlgo::Sha256Pickle, EngineHashAlgo::Sha256Cbor] {
+            let hasher = EngineBlockHasher::new(algo, 64, 0, DEFAULT_NONE_HASH_SEED);
+            let input = HashInputs { tokens: &tokens, mm: &mm, cache_salt: Some("opd:-:3"), weight_version: None, lora: None };
+            let mut times = Vec::new();
+            for _ in 0..50 {
+                let t = std::time::Instant::now();
+                std::hint::black_box(hasher.block_hashes(&input));
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("HASH_86K {algo:?} ms p50={:.3} p95={:.3}", times[25], times[47]);
+        }
+    }
 }
