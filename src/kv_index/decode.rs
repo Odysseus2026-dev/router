@@ -93,6 +93,10 @@ fn decode_event(event: Value) -> Result<KVEvent, String> {
                 "locality",
                 "ownership",
                 "session_id",
+                // [ROUTER-V2] kv12 / vLLM: the tokens past each block that a
+                // lookahead (drafter) hash covers; present only with
+                // num_hash_lookahead_tokens > 0. Validated, not modeled.
+                "lookahead_token_ids",
             ],
             &[
                 "block_hashes",
@@ -136,6 +140,26 @@ fn decode_event(event: Value) -> Result<KVEvent, String> {
                 }
             }
             Some("parent_block_hash") if !value.is_nil() => validate_wire_hash(value)?,
+            Some("lookahead_token_ids") if !value.is_nil() => {
+                let lists = value
+                    .as_array()
+                    .ok_or("KV event lookahead_token_ids must be an array or nil")?;
+                let blocks = pairs
+                    .iter()
+                    .find(|(key, _)| key.as_str() == Some("block_hashes"))
+                    .and_then(|(_, hashes)| hashes.as_array())
+                    .map_or(0, Vec::len);
+                if lists.len() != blocks
+                    || !lists.iter().all(|list| {
+                        list.as_array()
+                            .is_some_and(|ids| ids.iter().all(|id| id.as_u64().is_some()))
+                    })
+                {
+                    return Err(
+                        "KV event lookahead_token_ids must hold one token list per block".into(),
+                    );
+                }
+            }
             Some(
                 "medium" | "lora_name" | "kv_cache_spec_kind" | "locality" | "ownership"
                 | "session_id",
@@ -543,5 +567,48 @@ mod tests {
             nested.extend_from_slice(&payload);
             assert!(decode_batch(&nested).is_err(), "nested marker {marker:#x}");
         }
+    }
+
+    /// [ROUTER-V2] A kv12 engine with a drafter publishes
+    /// `lookahead_token_ids` (omit_defaults drops it otherwise); a batch with
+    /// it decodes instead of being refused as an unknown field.
+    #[test]
+    fn lookahead_token_ids_from_a_drafting_engine_decode() {
+        let event = |lookahead: Value| {
+            Value::Map(vec![
+                (Value::from("type"), Value::from("BlockStored")),
+                (
+                    Value::from("block_hashes"),
+                    Value::Array(vec![Value::Binary(vec![7; 32]), Value::Binary(vec![8; 32])]),
+                ),
+                (Value::from("parent_block_hash"), Value::Nil),
+                (
+                    Value::from("token_ids"),
+                    Value::Array((0..4).map(Value::from).collect()),
+                ),
+                (Value::from("block_size"), Value::from(2)),
+                (Value::from("lora_id"), Value::Nil),
+                (Value::from("medium"), Value::from("GPU")),
+                (Value::from("lora_name"), Value::Nil),
+                (Value::from("lookahead_token_ids"), lookahead),
+            ])
+        };
+        let batch = |lookahead: Value| {
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(
+                &mut bytes,
+                &Value::Array(vec![Value::F64(1.0), Value::Array(vec![event(lookahead)])]),
+            )
+            .unwrap();
+            decode_batch(&bytes)
+        };
+        let ok = batch(Value::Array(vec![
+            Value::Array(vec![Value::from(5), Value::from(6), Value::from(7)]),
+            Value::Array(vec![Value::from(8), Value::from(9), Value::from(10)]),
+        ]));
+        assert!(ok.is_ok(), "{ok:?}");
+        assert!(batch(Value::Nil).is_ok());
+        assert!(batch(Value::Array(vec![Value::Array(vec![Value::from(5)])])).is_err());
+        assert!(batch(Value::from("x")).is_err());
     }
 }
