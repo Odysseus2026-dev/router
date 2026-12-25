@@ -7,6 +7,7 @@ use super::pd_decode_bucket::{self, LongRequest, PdTuning, PdTuningParams};
 use super::pd_decode_prefix::{self, DecodePrefixConfig, DecodePrefixTable};
 use super::pd_prefill_admit;
 use super::pd_prefill_affinity;
+use super::pd_kv_predict;
 use super::pd_mm_layout;
 use super::pd_prefill_cost;
 use super::pd_program_adapter::{self, PdProgramRuntime};
@@ -357,7 +358,8 @@ impl ExactKv {
         )
     }
 
-    /// (local, Store) prompt tokens per P worker URL.
+    /// (local, Store) prompt tokens per P worker URL; the prediction is kept
+    /// for the P answer's verification ([`pd_kv_predict`]).
     fn prefill_cache(
         &self,
         request: &Value,
@@ -367,19 +369,24 @@ impl ExactKv {
         let matched = self.index.match_prefix(&keys);
         let block = self.hasher.block_size() as u64;
         let store = u64::from(matched.store_blocks) * block;
-        Some(
-            workers
-                .iter()
-                .map(|worker| {
-                    let target = crate::kv_index::RoutableTarget {
-                        instance_id: Arc::from(worker.base_url()),
-                        dp_rank: worker.dp_rank().unwrap_or(0) as u32,
-                    };
-                    let local = u64::from(matched.device_blocks(&target)) * block;
-                    (worker.url().to_owned(), (local, store.saturating_sub(local)))
-                })
-                .collect(),
-        )
+        let cache = workers
+            .iter()
+            .map(|worker| {
+                let target = VllmPDRouter::kv_target(worker.as_ref());
+                let local = u64::from(matched.device_blocks(&target)) * block;
+                (worker.url().to_owned(), (local, store.saturating_sub(local)))
+            })
+            .collect();
+        pd_kv_predict::remember(
+            request,
+            pd_kv_predict::Prediction {
+                keys,
+                matched,
+                block_size: block,
+                at: Instant::now(),
+            },
+        );
+        Some(cache)
     }
 }
 
@@ -1451,6 +1458,15 @@ impl VllmPDRouter {
             );
         }
         Ok(Some(config))
+    }
+
+    /// [ROUTER-V2] A P rank as the exact KV index names it: the event source
+    /// is the engine's base URL, the rank its DP rank.
+    fn kv_target(worker: &dyn Worker) -> crate::kv_index::RoutableTarget {
+        crate::kv_index::RoutableTarget {
+            instance_id: Arc::from(worker.base_url()),
+            dp_rank: worker.dp_rank().unwrap_or(0) as u32,
+        }
     }
 
     /// [jwmc2.2] The decode prefix table, when the D choice is made after P
@@ -2658,6 +2674,18 @@ impl VllmPDRouter {
 
         // Stage 1: Prepare prefill request with max_tokens=1 and kv_transfer_params
         let mut prefill_request = Self::prepare_prefill_request(original_request.clone(), path);
+        // [ROUTER-V2] A strict request (verl.kv_expect_strict) tells its P leg
+        // the cached prefix the index predicted there: fail fast, not wrong.
+        if self.exact_kv.is_some() {
+            if let Some(expect) = pd_kv_predict::expect_field(
+                &original_request,
+                &Self::kv_target(prefill_worker.as_ref()),
+            ) {
+                if let Some(verl) = prefill_request.get_mut("verl").and_then(Value::as_object_mut) {
+                    verl.insert("kv_expect".into(), expect);
+                }
+            }
+        }
 
         // Generate a connector-specific transfer_id (None for NIXL)
         let transfer_id = self.generate_transfer_id();
@@ -2764,6 +2792,35 @@ impl VllmPDRouter {
         // admission capacity while D generates the response.
         drop(prefill_permit);
         let (status, content_type, prefill_bytes) = finished_prefill?;
+        // [ROUTER-V2] The P leg's prediction (if the index was consulted).
+        let prediction = self
+            .exact_kv
+            .as_ref()
+            .and_then(|_| pd_kv_predict::take(&original_request));
+        if let (Some(exact), Some(prediction)) = (&self.exact_kv, &prediction) {
+            if pd_kv_predict::is_expect_failure(status.as_u16(), &prefill_bytes) {
+                pd_kv_predict::expect_failed(
+                    &exact.index,
+                    prediction,
+                    &Self::kv_target(prefill_worker.as_ref()),
+                );
+                metrics::counter!("vllm_router_pd_kv_prediction_total", "outcome" => "expect_failed")
+                    .increment(1);
+                warn!(
+                    "P leg {} found less cached prefix than the KV index predicted (412); stale claims dropped, \
+                     answered 503 for the client's re-send",
+                    prefill_worker.url()
+                );
+                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+                RouterMetrics::record_pd_request(path);
+                RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+                return Ok((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({"error": "stale KV prediction (P leg found less cached prefix); retry"})),
+                )
+                    .into_response());
+            }
+        }
         if !status.is_success() {
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             RouterMetrics::record_pd_request(path);
@@ -2798,6 +2855,16 @@ impl VllmPDRouter {
                 });
             }
         };
+        if let (Some(exact), Some(prediction)) = (&self.exact_kv, &prediction) {
+            let outcome = pd_kv_predict::verify(
+                &exact.index,
+                prediction,
+                &Self::kv_target(prefill_worker.as_ref()),
+                &prefill_response_json,
+            );
+            metrics::counter!("vllm_router_pd_kv_prediction_total", "outcome" => outcome.label())
+                .increment(1);
+        }
 
         if self.epd.is_some()
             && !matches!(self.kv_connector, KvConnector::Mooncake)
