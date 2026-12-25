@@ -5,6 +5,7 @@ use super::logprobs_merge;
 use super::pd_cached_tokens;
 use super::pd_decode_bucket::{self, LongRequest, PdTuning, PdTuningParams};
 use super::pd_decode_prefix::{self, DecodePrefixConfig, DecodePrefixTable};
+use super::pd_frame::{self, PdFrame};
 use super::pd_prefill_admit;
 use super::pd_prefill_affinity;
 use super::pd_program_adapter::{self, PdProgramRuntime};
@@ -1522,6 +1523,7 @@ impl VllmPDRouter {
         request: &Value,
         path: &str,
         headers: Option<&HeaderMap>,
+        frame: Option<&PdFrame>,
     ) -> Option<Arc<dyn Worker>> {
         let (live, engines) = self.live_decode_candidates();
         let not_prefill = |worker: &Arc<dyn Worker>| worker.base_url() != prefill.base_url();
@@ -1551,10 +1553,10 @@ impl VllmPDRouter {
             .collect();
         // [jwmc2.3] One snapshot of the runtime parameters per D choice.
         let params = self.pd_tuning.as_ref().map(|tuning| tuning.params());
-        let tokens = self
-            .pd_tuning
-            .as_ref()
-            .and_then(|_| Self::request_token_ids(request));
+        let tokens = self.pd_tuning.as_ref().and_then(|_| match frame {
+            Some(frame) => frame.token_ids(), // [V2-WIRE] the frame payload's ids
+            None => Self::request_token_ids(request),
+        });
         // [PD-VL] Lengths are the expanded prompt's (`verl.prompt_len`, else
         // the `token_ids` count); prefix hashes stay on `token_ids`.
         let prompt_len = request_prompt_len(request);
@@ -1951,6 +1953,7 @@ impl VllmPDRouter {
                 attempt.clone(),
                 Some(permit),
                 false,
+                None,
             )
             .await;
         Some(match result {
@@ -2155,6 +2158,7 @@ impl VllmPDRouter {
                 attempt.clone(),
                 None,
                 defer_decode,
+                None,
             )
             .await
         {
@@ -2412,8 +2416,23 @@ impl VllmPDRouter {
         // [jwmc2.2] `decode_worker` is only the provisional admission pick:
         // the D leg goes to the Decode chosen after P returned.
         decode_deferred: bool,
+        // [V2-WIRE] a frame request: `original_request` is its header, both legs
+        // are frames of the edited header + this payload (sequential dispatch only)
+        mut frame: Option<PdFrame>,
     ) -> Result<Response, PDRouterError> {
         debug!("ENTERED process_vllm_two_stage_request method");
+        if frame.is_some() && !decode_deferred {
+            return Ok((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "PD frame without the D chosen after P",
+            )
+                .into_response());
+        }
+        let leg_content_type = if frame.is_some() {
+            pd_frame::FRAME_MEDIA
+        } else {
+            "application/json"
+        };
         let mut decode_worker = decode_worker;
         let start_time = Instant::now();
         if crate::backend::is_grpc_url(prefill_worker.url()) {
@@ -2569,11 +2588,13 @@ impl VllmPDRouter {
         // [RSS 12-22] Serialize the P leg once (the bytes `RequestBuilder::json`
         // sent; a resend reuses them) and free its JSON before P runs; the
         // resend warning keeps only the two ids it names.
-        let prefill_body = Bytes::from(serde_json::to_vec(&prefill_request).map_err(|error| {
-            PDRouterError::NetworkError {
-                message: format!("Failed to serialize the prefill request: {error}"),
-            }
-        })?);
+        let prefill_body = match frame.as_mut() {
+            Some(frame) => frame.leg_body(&prefill_request),
+            None => serde_json::to_vec(&prefill_request).map(Bytes::from),
+        }
+        .map_err(|error| PDRouterError::NetworkError {
+            message: format!("Failed to serialize the prefill request: {error}"),
+        })?;
         let prefill_ids = prefill_log_view(&prefill_request);
         drop(prefill_request);
 
@@ -2583,7 +2604,7 @@ impl VllmPDRouter {
         let prefill_request_builder = |client: &reqwest::Client| {
             let mut builder = client
                 .post(&prefill_url)
-                .header("Content-Type", "application/json")
+                .header("Content-Type", leg_content_type)
                 .header(
                     "Authorization",
                     format!(
@@ -2702,6 +2723,7 @@ impl VllmPDRouter {
                     &original_request,
                     path,
                     headers,
+                    frame.as_ref(),
                 )
                 .await
             {
@@ -2791,7 +2813,7 @@ impl VllmPDRouter {
         let mut decode_request_builder = self
             .fresh_client
             .post(&decode_url)
-            .header("Content-Type", "application/json")
+            .header("Content-Type", leg_content_type)
             .header(
                 "Authorization",
                 format!(
@@ -2807,7 +2829,14 @@ impl VllmPDRouter {
 
         attempt.begin_decode();
         // [RSS 12-22] serialized into the leg's body: free the JSON before D runs
-        let decode_request_builder = decode_request_builder.json(&decode_request);
+        let decode_request_builder = match frame.take() {
+            Some(mut frame) => decode_request_builder.body(frame.leg_body(&decode_request).map_err(
+                |error| PDRouterError::NetworkError {
+                    message: format!("Failed to serialize the decode request: {error}"),
+                },
+            )?),
+            None => decode_request_builder.json(&decode_request),
+        };
         drop(decode_request);
         let decode_response = match otel_http::send_client_request(
             decode_request_builder,
@@ -4005,6 +4034,56 @@ impl RouterTrait for VllmPDRouter {
         method: &Method,
         body: serde_json::Value,
     ) -> Response {
+        self.route_transparent_frame(headers, path, method, body, None)
+            .await
+    }
+
+    /// [V2-WIRE] verl's binary frame: the header is the routed request, the payload (token
+    /// ids, image blobs) goes to P and D unchanged. Only the static-pool sequential dispatch
+    /// (D chosen after P) takes it; elsewhere 415, and verl resends the JSON body.
+    async fn route_inference_generate_frame(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: Bytes,
+    ) -> Response {
+        if self.use_discovery || !self.defers_decode() {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                format!(
+                    "{} bodies need the static-pool Mooncake dispatch with the D chosen after P",
+                    pd_frame::FRAME_MEDIA
+                ),
+            )
+                .into_response();
+        }
+        let (header, frame) = match pd_frame::parse(body) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                return (StatusCode::BAD_REQUEST, format!("PD frame: {reason}")).into_response()
+            }
+        };
+        self.route_transparent_frame(
+            headers,
+            "/inference/v1/generate",
+            &Method::POST,
+            header,
+            Some(frame),
+        )
+        .await
+    }
+}
+
+impl VllmPDRouter {
+    /// `route_transparent` of a JSON body (`frame` None) or of a frame's header with its
+    /// payload ([V2-WIRE]).
+    async fn route_transparent_frame(
+        &self,
+        headers: Option<&HeaderMap>,
+        path: &str,
+        method: &Method,
+        body: serde_json::Value,
+        frame: Option<PdFrame>,
+    ) -> Response {
         // Only handle POST requests for inference
         if *method != Method::POST {
             return (
@@ -4023,6 +4102,11 @@ impl RouterTrait for VllmPDRouter {
         let request_json = body;
 
         if self.use_discovery {
+            if frame.is_some() {
+                // route_inference_generate_frame answered 415 already
+                return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "PD frame with discovery")
+                    .into_response();
+            }
             // Discovery mode - use vLLM-specific two-stage processing
             self.process_vllm_request(request_json, path, headers).await
         } else {
@@ -4105,6 +4189,7 @@ impl RouterTrait for VllmPDRouter {
                     attempt.clone(),
                     None,
                     defer_decode,
+                    frame,
                 )
                 .await
             {
@@ -4191,6 +4276,10 @@ mod rss_tests;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[path = "pd_vl_len_tests.rs"]
 mod vl_len_tests;
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[path = "pd_frame_tests.rs"]
+mod frame_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 mod tests {

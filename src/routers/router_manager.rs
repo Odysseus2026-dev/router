@@ -623,6 +623,24 @@ impl RouterTrait for RouterManager {
         }
     }
 
+    async fn route_inference_generate_frame(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: bytes::Bytes,
+    ) -> Response {
+        let router = self.select_router_for_request(headers, None);
+
+        if let Some(router) = router {
+            router.route_inference_generate_frame(headers, body).await
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                "No router available for this request",
+            )
+                .into_response()
+        }
+    }
+
     /// Route a chat completion request
     async fn route_chat(
         &self,

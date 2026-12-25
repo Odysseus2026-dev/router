@@ -97,6 +97,24 @@ pub trait RouterTrait: Send + Sync + Debug + WorkerManagement {
         model_id: Option<&str>,
     ) -> Response;
 
+    /// [V2-WIRE] Route verl's binary PD frame (`http::pd_frame::FRAME_MEDIA`) on
+    /// `/inference/v1/generate`. Only the vLLM PD router takes it; any other router answers
+    /// 415 (verl then sends that router the JSON body).
+    async fn route_inference_generate_frame(
+        &self,
+        _headers: Option<&HeaderMap>,
+        _body: bytes::Bytes,
+    ) -> Response {
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            format!(
+                "{} bodies are taken by the vLLM PD router only",
+                http::pd_frame::FRAME_MEDIA
+            ),
+        )
+            .into_response()
+    }
+
     /// Route a chat completion request
     async fn route_chat(
         &self,
