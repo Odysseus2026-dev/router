@@ -1460,6 +1460,52 @@ impl VllmPDRouter {
         Ok(Some(config))
     }
 
+    /// [ROUTER-V2] A strict P leg answered 412 `verl_pd_kv_expect_failed`:
+    /// drop the stale claims and answer 503 (verl's PD client re-sends once;
+    /// the re-sent request's choice no longer sees them).
+    fn kv_expect_failure(
+        &self,
+        prediction: Option<&pd_kv_predict::Prediction>,
+        prefill: &dyn Worker,
+        status: StatusCode,
+        body: &[u8],
+    ) -> Option<Response> {
+        let (exact, prediction) = (self.exact_kv.as_ref()?, prediction?);
+        if !pd_kv_predict::is_expect_failure(status.as_u16(), body) {
+            return None;
+        }
+        pd_kv_predict::expect_failed(&exact.index, prediction, &Self::kv_target(prefill));
+        metrics::counter!("vllm_router_pd_kv_prediction_total", "outcome" => "expect_failed")
+            .increment(1);
+        warn!(
+            "P leg {} found less cached prefix than the KV index predicted (412); stale claims dropped, \
+             answered 503 for the client's re-send",
+            prefill.url()
+        );
+        Some(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({"error": "stale KV prediction (P leg found less cached prefix); retry"})),
+            )
+                .into_response(),
+        )
+    }
+
+    /// [ROUTER-V2] Check the prediction against the P answer's psrc.
+    fn verify_kv_prediction(
+        &self,
+        prediction: Option<&pd_kv_predict::Prediction>,
+        prefill: &dyn Worker,
+        answer: &Value,
+    ) -> Option<pd_kv_predict::Outcome> {
+        let (exact, prediction) = (self.exact_kv.as_ref()?, prediction?);
+        let outcome =
+            pd_kv_predict::verify(&exact.index, prediction, &Self::kv_target(prefill), answer);
+        metrics::counter!("vllm_router_pd_kv_prediction_total", "outcome" => outcome.label())
+            .increment(1);
+        Some(outcome)
+    }
+
     /// [ROUTER-V2] A P rank as the exact KV index names it: the event source
     /// is the engine's base URL, the rank its DP rank.
     fn kv_target(worker: &dyn Worker) -> crate::kv_index::RoutableTarget {
@@ -2792,34 +2838,19 @@ impl VllmPDRouter {
         // admission capacity while D generates the response.
         drop(prefill_permit);
         let (status, content_type, prefill_bytes) = finished_prefill?;
-        // [ROUTER-V2] The P leg's prediction (if the index was consulted).
+        // [ROUTER-V2] The P leg's prediction (if the index was consulted):
+        // a strict leg's 412 = stale prediction, failed before it ran.
         let prediction = self
             .exact_kv
             .as_ref()
             .and_then(|_| pd_kv_predict::take(&original_request));
-        if let (Some(exact), Some(prediction)) = (&self.exact_kv, &prediction) {
-            if pd_kv_predict::is_expect_failure(status.as_u16(), &prefill_bytes) {
-                pd_kv_predict::expect_failed(
-                    &exact.index,
-                    prediction,
-                    &Self::kv_target(prefill_worker.as_ref()),
-                );
-                metrics::counter!("vllm_router_pd_kv_prediction_total", "outcome" => "expect_failed")
-                    .increment(1);
-                warn!(
-                    "P leg {} found less cached prefix than the KV index predicted (412); stale claims dropped, \
-                     answered 503 for the client's re-send",
-                    prefill_worker.url()
-                );
-                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-                RouterMetrics::record_pd_request(path);
-                RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
-                return Ok((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    axum::Json(json!({"error": "stale KV prediction (P leg found less cached prefix); retry"})),
-                )
-                    .into_response());
-            }
+        if let Some(response) =
+            self.kv_expect_failure(prediction.as_ref(), prefill_worker.as_ref(), status, &prefill_bytes)
+        {
+            RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+            RouterMetrics::record_pd_request(path);
+            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+            return Ok(response);
         }
         if !status.is_success() {
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -2855,16 +2886,7 @@ impl VllmPDRouter {
                 });
             }
         };
-        if let (Some(exact), Some(prediction)) = (&self.exact_kv, &prediction) {
-            let outcome = pd_kv_predict::verify(
-                &exact.index,
-                prediction,
-                &Self::kv_target(prefill_worker.as_ref()),
-                &prefill_response_json,
-            );
-            metrics::counter!("vllm_router_pd_kv_prediction_total", "outcome" => outcome.label())
-                .increment(1);
-        }
+        self.verify_kv_prediction(prediction.as_ref(), prefill_worker.as_ref(), &prefill_response_json);
 
         if self.epd.is_some()
             && !matches!(self.kv_connector, KvConnector::Mooncake)
@@ -6854,5 +6876,104 @@ mod tests {
                 decode.decrement_load();
             }
         }
+    }
+
+    /// [ROUTER-V2] The exact KV index through the router: the cost-model P
+    /// choice reads the index's split and keeps the prediction; a strict
+    /// request's P leg would get `verl.kv_expect`; a 412 drops the stale
+    /// claims and answers 503; a 200 whose psrc shows fewer local tokens
+    /// drops the claims past them; the index off, nothing of this runs.
+    #[tokio::test]
+    async fn exact_index_prediction_expectation_and_fail_fast() {
+        use crate::engine_block_hash::{EngineBlockHasher, EngineHashAlgo, HashInputs, DEFAULT_NONE_HASH_SEED};
+        use crate::kv_index::exact::{key_of, ExactKvIndex};
+        use crate::policies::StickyLeastLoadedPolicy;
+        let ctx = Arc::new(
+            crate::server::AppContext::new(crate::config::RouterConfig::default(), reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        ctx.policy_registry.set_prefill_policy(Arc::new(StickyLeastLoadedPolicy::new()));
+        ctx.policy_registry.set_decode_policy(Arc::new(StickyLeastLoadedPolicy::new()));
+        let mut router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        let mut affinity = pd_prefill_affinity::AffinityConfig::new(pd_prefill_affinity::AffinityMode::Prefer);
+        affinity.cost = Some(pd_prefill_cost::CostModel::default());
+        router.prefill_affinity = Some(affinity);
+        let hasher = EngineBlockHasher::new(EngineHashAlgo::Sha256Pickle, 16, 0, DEFAULT_NONE_HASH_SEED);
+        let index = Arc::new(ExactKvIndex::new(std::time::Duration::from_secs(600)));
+        router.exact_kv = Some(ExactKv { index: index.clone(), hasher: hasher.clone() });
+        let prefill: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| {
+                Arc::new(DPAwareWorker::new("http://prefill".into(), rank, 2, WorkerType::Prefill { bootstrap_port: None }))
+                    as Arc<dyn Worker>
+            })
+            .collect();
+        let decode = [Arc::new(BasicWorker::new("http://decode".into(), WorkerType::Decode)) as Arc<dyn Worker>];
+        let tokens: Vec<u32> = (0..160).collect();
+        let keys: Vec<u64> = hasher
+            .block_hashes(&HashInputs { cache_salt: Some("ns"), ..HashInputs::text(&tokens) })
+            .iter()
+            .map(|h| key_of(h))
+            .collect();
+        assert_eq!(keys.len(), 10);
+        // rank 1 holds 8 blocks on device, the Store all 10 (as engine events would say)
+        index.store_device(&VllmPDRouter::kv_target(prefill[1].as_ref()), &keys[..8]);
+        index.store_pool(&keys);
+        let request = json!({"request_id": "rq", "model": "m", "token_ids": tokens,
+                             "sampling_params": {"s6_cache_salt": "ns"}, "verl": {"kv_expect_strict": true}});
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "s".parse().unwrap());
+        let (selection, attempt) = router
+            .admit_pair(&prefill, &decode, &request, "/v1/completions", Some(&headers), true)
+            .await
+            .unwrap();
+        let chosen = prefill[selection.prefill.worker_index].clone();
+        let model = pd_prefill_cost::CostModel::default();
+        let (local, store) = if selection.prefill.worker_index == 1 { (128, 32) } else { (0, 160) };
+        let want = model.cost(pd_prefill_cost::Split { local, store, miss: 160 - local - store });
+        assert_eq!(selection.prefill.new_prefill_tokens, Some(want), "charged the index split");
+        drop(attempt);
+        // the strict leg's expectation
+        let expect = pd_kv_predict::expect_field(&request, &VllmPDRouter::kv_target(chosen.as_ref())).unwrap();
+        assert_eq!(expect, json!({"cached_tokens": local + store}));
+        // a 412 kv_expect_failed: 503, claims dropped
+        let prediction = pd_kv_predict::take(&request).unwrap();
+        let none = router.kv_expect_failure(Some(&prediction), chosen.as_ref(), StatusCode::OK, b"{}");
+        assert!(none.is_none());
+        let response = router
+            .kv_expect_failure(
+                Some(&prediction),
+                prefill[1].as_ref(),
+                StatusCode::PRECONDITION_FAILED,
+                br#"{"verl_pd_kv_expect_failed": {"cached": 0}}"#,
+            )
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let m = index.match_prefix(&keys);
+        assert_eq!((m.device_blocks(&VllmPDRouter::kv_target(prefill[1].as_ref())), m.store_blocks), (0, 0));
+        // verification of a 200 answer: rank 1 had only 2 of 8 predicted blocks
+        index.store_device(&VllmPDRouter::kv_target(prefill[1].as_ref()), &keys[..8]);
+        let prediction = pd_kv_predict::Prediction {
+            keys: keys.clone(),
+            matched: index.match_prefix(&keys),
+            block_size: 16,
+            at: std::time::Instant::now(),
+        };
+        let outcome = router.verify_kv_prediction(
+            Some(&prediction),
+            prefill[1].as_ref(),
+            &json!({"verl_pd_psrc": {"local": 32, "external": 0}}),
+        );
+        assert_eq!(outcome, Some(pd_kv_predict::Outcome::DeviceStale));
+        assert_eq!(index.match_prefix(&keys).device_blocks(&VllmPDRouter::kv_target(prefill[1].as_ref())), 2);
+        // index off: no prediction, no expectation
+        router.exact_kv = None;
+        let request2 = json!({"request_id": "rq2", "model": "m", "token_ids": vec![1; 64], "verl": {"kv_expect_strict": true}});
+        let (_, attempt) = router
+            .admit_pair(&prefill, &decode, &request2, "/v1/completions", Some(&headers), true)
+            .await
+            .unwrap();
+        drop(attempt);
+        assert!(pd_kv_predict::take(&request2).is_none());
+        assert!(router.verify_kv_prediction(Some(&prediction), prefill[1].as_ref(), &json!({})).is_none());
     }
 }
