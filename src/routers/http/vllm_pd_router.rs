@@ -485,6 +485,29 @@ fn prefill_log_view(prefill_request: &Value) -> Value {
 /// (`handle_decode_response`: stream, logprobs, echo), without the prompt, so
 /// the request JSON (32 bytes per prompt token as a `Value`) is not held for
 /// the whole Decode leg.
+/// [D-META 12-25] A verl PD image request whose D leg takes its images as metadata (`verl.kwargs.pd_mm.dmeta`
+/// true: each image's grid + UUID; verl branch jw/pd-vl-dmeta-20261225) does not send the raw images to D: the D
+/// leg's body drops `verl.kwargs.pd_mm.raw` (the P leg keeps it; the verl D server never decodes it). Returns the
+/// base64 bytes dropped (0: not such a request, the body is untouched).
+fn strip_dmeta_pixels(body: &mut Value) -> usize {
+    let Some(pd_mm) = body
+        .pointer_mut("/verl/kwargs/pd_mm")
+        .and_then(Value::as_object_mut)
+    else {
+        return 0;
+    };
+    if pd_mm.get("dmeta").and_then(Value::as_bool) != Some(true) {
+        return 0;
+    }
+    match pd_mm.remove("raw") {
+        Some(Value::Array(images)) => images
+            .iter()
+            .map(|image| image.as_str().map_or(0, str::len))
+            .sum(),
+        _ => 0,
+    }
+}
+
 fn decode_response_view(request: &Value) -> Value {
     let mut view = serde_json::Map::new();
     for key in ["stream", "logprobs", "echo"] {
@@ -2987,6 +3010,8 @@ impl VllmPDRouter {
         // response handling keeps only the fields it reads
         let response_view = decode_response_view(&original_request);
         let mut decode_request = original_request;
+        // after P: a P leg the router re-sends (a refused admission) still needs the images
+        strip_dmeta_pixels(&mut decode_request);
         if self.epd.is_some() {
             // D receives the prompt layout and KV, not P's EC reservations.
             if let Some(obj) = decode_request.as_object_mut() {
@@ -3393,6 +3418,7 @@ impl VllmPDRouter {
             .ok()?;
 
         let mut decode_request = original_request.clone();
+        strip_dmeta_pixels(&mut decode_request);
         if self.epd.is_some() {
             // D receives the prompt layout and KV, not P's EC reservations.
             if let Some(obj) = decode_request.as_object_mut() {
@@ -4596,6 +4622,33 @@ mod tests {
                 decode_body_buffer_limit(status, "/inference/v1/generate", false),
                 PD_BUFFERED_BODY_LIMIT_BYTES
             );
+        }
+    }
+
+    #[test]
+    fn strip_dmeta_pixels_drops_only_a_dmeta_requests_raw_images() {
+        let pd_mm = json!({"v": 1, "raw": ["aGVsbG8=", "d29ybGQ="], "sha1": ["a", "b"], "uuid": ["u1", "u2"],
+                           "grid": [[1, 4, 4], [1, 4, 4]], "prompt_len": 40, "dmeta": true});
+        let mut body = json!({"token_ids": [1, 2, 3], "verl": {"session_id": "s", "prompt_len": 40,
+                              "kwargs": {"pd_mm": pd_mm.clone()}}});
+        assert_eq!(strip_dmeta_pixels(&mut body), 16);
+        let mut want = pd_mm.clone();
+        want.as_object_mut().unwrap().remove("raw");
+        assert_eq!(body["verl"]["kwargs"]["pd_mm"], want);
+        assert_eq!(body["verl"]["prompt_len"], json!(40));
+        assert_eq!(body["token_ids"], json!([1, 2, 3]));
+        assert_eq!(strip_dmeta_pixels(&mut body), 0); // already stripped
+        // v1 (no dmeta / dmeta false), text requests and other bodies are untouched
+        for mut other in [
+            json!({"verl": {"kwargs": {"pd_mm": {"raw": ["aGVsbG8="], "prompt_len": 9}}}}),
+            json!({"verl": {"kwargs": {"pd_mm": {"raw": ["aGVsbG8="], "dmeta": false}}}}),
+            json!({"verl": {"kwargs": {}}}),
+            json!({"token_ids": [1]}),
+            json!({"verl": {"kwargs": {"pd_mm": null}}}),
+        ] {
+            let before = other.clone();
+            assert_eq!(strip_dmeta_pixels(&mut other), 0);
+            assert_eq!(other, before);
         }
     }
 
