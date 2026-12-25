@@ -13,7 +13,7 @@
 //! salts, images, LoRA and lookahead are part of the key for free, and stores
 //! 16 bytes per (block, device) entry.
 //!
-//! Layout (per shard, 64 shards by key):
+//! Layout (per shard, 512 shards by key):
 //! - `device: u64 -> u64`: two packed owner slots `(target id + 1) << 16 |
 //!   target generation`; a third owner moves the entry to `overflow`.
 //! - `store: u64 -> u32`: the last time (seconds since the index epoch) the
@@ -37,7 +37,7 @@ use parking_lot::RwLock;
 use super::types::RoutableTarget;
 use super::wire::{ExternalBlockHash, KVEvent, KVEventBatch};
 
-const SHARDS: usize = 64;
+const SHARDS: usize = 512; // [bench] 64 shards: a 3M-entry shard resize stalled writers and readers ~87 ms (p99 at 1e8 keys)
 const OVERFLOW: u32 = u32::MAX;
 
 /// The 64-bit index key of an engine block hash (first 8 bytes, big endian;
